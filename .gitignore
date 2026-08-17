@@ -1,3 +1,13 @@
-node_modules/
+/dist/
+/node_modules/
+/vendor/
+*.zip
+*.zip.sig
+*.privkey.b64
+*.keypair.json
 .DS_Store
+
+# SDD working notes (briefs, per-task reports, progress) — local scratch, not
+# shipped. The committed spec and plan live under docs/superpowers/ instead.
+# Restored after generation: the generator's own .gitignore does not carry it.
 .superpowers/

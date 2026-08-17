@@ -1,0 +1,74 @@
+{
+  "id": "vb-compliance-export",
+  "slug": "vb-compliance-export",
+  "name": "Compliance Export",
+  "version": "0.1.0",
+  "description": "Export a scoped, attested change-control evidence package from the platform audit log, organised into FTC Safeguards Rule 314.4 control families, with a declared-coverage section stating what the platform does not log.",
+  "author": "Carmelo Santana",
+  "visibility": "marketplace",
+  "status": "draft",
+  "enabledByDefault": false,
+  "engines": {
+    "vctrbase": "^1.0.0"
+  },
+  "provider": "Vctrs\\Plugins\\VbComplianceExport\\VbComplianceExportServiceProvider",
+  "uiMode": "module",
+  "ui": {
+    "entry": "dist/entry.js",
+    "nav": [
+      {
+        "key": "vb-compliance-export",
+        "label": "Compliance Export",
+        "path": "/dashboard/plugins/vb-compliance-export/view"
+      }
+    ],
+    "routes": [
+      {
+        "route": "/dashboard/plugins/vb-compliance-export/view",
+        "title": "Compliance Export"
+      }
+    ]
+  },
+  "permissions": [
+    "vb-compliance-export.exports.run.rooftop",
+    "vb-compliance-export.values.include.rooftop",
+    "vb-compliance-export.runs.read.rooftop"
+  ],
+  "permissionGrants": {
+    "vb-compliance-export.exports.run.rooftop": [
+      "agency_owner",
+      "agency_admin",
+      "group_owner",
+      "group_admin",
+      "rooftop_owner",
+      "rooftop_admin",
+      "read_only_auditor"
+    ],
+    "vb-compliance-export.values.include.rooftop": [
+      "agency_owner",
+      "agency_admin",
+      "group_owner",
+      "group_admin",
+      "rooftop_owner",
+      "rooftop_admin"
+    ],
+    "vb-compliance-export.runs.read.rooftop": [
+      "agency_owner",
+      "agency_admin",
+      "group_owner",
+      "group_admin",
+      "rooftop_owner",
+      "rooftop_admin",
+      "read_only_auditor"
+    ]
+  },
+  "nav": [
+    {
+      "key": "vb-compliance-export",
+      "label": "Compliance Export",
+      "href": "/dashboard/plugins/vb-compliance-export/view",
+      "icon": "fileCheck"
+    }
+  ],
+  "distribution": "extracted"
+}
