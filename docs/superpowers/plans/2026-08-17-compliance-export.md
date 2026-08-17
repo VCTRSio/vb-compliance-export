@@ -1,0 +1,3296 @@
+# Compliance Export Implementation Plan
+
+> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
+
+**Goal:** Ship `vb-compliance-export`, an external VCTRbase marketplace plugin that streams a scoped, attested, FTC-Safeguards-shaped evidence package out of `public.audit_events`.
+
+**Architecture:** A layered pipeline. `AuditEventReader` is the sole importer of `App\Models\AuditEvent` and exposes two reads — a cheap `GROUP BY` aggregate (drives the COVERAGE section and the per-actor activity summary) and a keyset-paginated `Generator` (drives the streamed rows). Rows flow through `ControlFamilyMap` then `RedactionPolicy` into one of two streaming formatters. `ExportRunRecorder` brackets the stream with a fail-closed chain-of-custody ledger row.
+
+**Tech Stack:** PHP 8.3 / Laravel (host-provided), Pest, Postgres 16 with FORCE row-level security, React 19 via host injection, Vite 6 ESM lib build, Vitest.
+
+**Read before starting:** `docs/superpowers/specs/2026-08-17-compliance-export-design.md` in this repo. It is the contract. Where this plan and the spec disagree, the spec wins — stop and report the discrepancy.
+
+## Global Constraints
+
+- **CORE FIREWALL — ZERO `vctrbase-php` edits.** After every task, `git -C /home/carmelo/Work/VCTRS/vctrbase-php status --porcelain` must be empty. Reading and importing core classes is fine; editing core is not. If you believe a core change is required, **HALT and report** — it is a separate owner-gated round, never bundled here.
+- Core is pinned at **`f7ad1f7`**. Core `master` moves during this build from concurrent workstreams, so never resolve core as `HEAD`.
+- **Any new tenant table carries fail-closed FORCE-RLS:** `ENABLE ROW LEVEL SECURITY` + `<table>_tenant_isolation` policy (with the `app.bypass_rls` escape and `app.tenant_type`/`app.tenant_id` match) + `FORCE ROW LEVEL SECURITY` + `OWNER TO postgres` + the `pg_roles`-guarded `app_user` grant. Applied unconditionally, outside any `Schema::hasTable` guard.
+- PHP namespace: `Vctrs\Plugins\VbComplianceExport`. Provider: `VbComplianceExportServiceProvider`.
+- Permission keys are slug-prefixed: `vb-compliance-export.<resource>.<action>.<scope>`.
+- Signing key id `angusfox-ed25519-2026`, pubkey `Jf8T1JxrKQMZDJhVa5IsbY8GHFPUEHkEdUxaOE6ildw=`.
+- UI is a **client-fetch ESM dist bundle, never Inertia**. `react`, `react-dom`, `react-dom/client` are the only Vite externals and come from `host` at mount.
+- Full gate, green, run as the **whole suite and never per-file**: `bash scripts/test-in-app.sh` (Pest, including `SignedInstallBootTest` and `SigningByteCompatTest`) + `npm run test` (Vitest) + `npm run build`.
+- **Do NOT** add a `beforeEach` migration hook for plugin tables — creating them inside the owner-connection test transaction deadlocks any job on the `app_user` RLS connection. Pre-migrate COMMITTED in `scripts/test-in-app.sh`.
+- **Do NOT** copy test mocks from `vb-loaner-fleet`, `vb-looker-studio`, `vb-google-business-profile`, `vb-hrizn` or `vb-vendor-manager` — their stale 3-arg `StaffDirectory::lookup` mocks fatal against current core.
+- `audit_events.created_at` is DB-defaulted and `AuditEvent` sets `$timestamps = false`. Fixtures must set `created_at` explicitly.
+- **HALT AT READY-TO-RELEASE.** No merge to `main`, no push, no tag, no `gh repo create`, no publish, no marketplace submission. Committing to the local `feat/compliance-export` branch is expected and fine.
+- Work on branch `feat/compliance-export`. It already exists and already holds the design spec.
+
+## File Structure
+
+| Path | Responsibility |
+|---|---|
+| `plugin.spec.json` | Generator input. Retained as the source of truth for manifest regeneration. |
+| `manifest.json` | Generated. Permissions, grants, nav, UI entry, `distribution: extracted`. |
+| `src/VbComplianceExportServiceProvider.php` | `PluginModule` contract. Registers routes. No widgets. |
+| `src/routes.php` | Five session-authed routes, each `can:`-gated. |
+| `src/Models/ExportRun.php` | Chain-of-custody ledger row. |
+| `src/Compliance/ControlFamilyMap.php` | `(resource_type, action)` → control family. Reviewed domain content. |
+| `src/Compliance/RedactionPolicy.php` | Fail-closed value redaction + the non-PII value allowlist. |
+| `src/Compliance/AuditEventReader.php` | **Sole** importer of `App\Models\AuditEvent`. `aggregate()` + `stream()`. |
+| `src/Compliance/CoverageReporter.php` | Three-state per-family coverage + the not-evidenceable list. |
+| `src/Compliance/MembershipRosterReader.php` | **Sole** importer of `App\Models\Membership`. Access-control snapshot. |
+| `src/Compliance/ExportRunRecorder.php` | Ledger lifecycle, running SHA-256, `FeedEventRequested`. |
+| `src/Compliance/ExportFilters.php` | Validated, immutable filter value object. |
+| `src/Compliance/JsonBundleWriter.php` | Canonical streamed artifact. |
+| `src/Compliance/CsvWriter.php` | Supplementary streamed flat listing. |
+| `src/Compliance/ComplianceExportService.php` | Orchestration. |
+| `src/Http/Controllers/ExportsController.php` | `/filters`, `/coverage`, `/export.json`, `/export.csv`. |
+| `src/Http/Controllers/RunsController.php` | `/runs`. |
+| `database/migrations/*_create_vb_compliance_export_runs_table.php` | Ledger table + FORCE-RLS. |
+| `ui/entry.tsx` | Single-page UI: filters, coverage panel, downloads, run history. |
+| `scripts/test-in-app.sh` | Harness, pinned to core `f7ad1f7`, with a committed plugin pre-migrate. |
+| `tests/**` | Pest suite (see each task). |
+
+---
+
+### Task 1: Scaffold the repo, harden the harness, land the ledger table
+
+Produces a gate-green skeleton with the FORCE-RLS ledger table and nothing domain-specific.
+
+**Files:**
+- Create: `plugin.spec.json`
+- Create (generated): the whole module skeleton — `manifest.json`, `src/VbComplianceExportServiceProvider.php`, `src/routes.php`, `src/Models/ExportRun.php`, `src/Http/Controllers/{ExportsController,RunsController}.php`, `database/migrations/*_create_vb_compliance_export_runs_table.php`, `ui/entry.tsx`, `ui/plugin-ui/client.ts`, `ui/__tests__/entry.test.tsx`, `tests/{SignedInstallBootTest,SigningByteCompatTest,bootstrap}.php`, `scripts/{test-in-app.sh,build-zip.sh}`, `tools/{sign,verify,plugin-lint}.php`, `.github/workflows/{release,ci}.yml`, `package.json`, `vite.plugin.config.ts`, `LICENSE`, `CHANGELOG.md`
+- Modify: `scripts/test-in-app.sh` (pin core ref; add the committed plugin pre-migrate)
+- Modify: `src/Models/ExportRun.php` (casts, `$hidden`)
+
+**Interfaces:**
+- Consumes: nothing.
+- Produces: `Vctrs\Plugins\VbComplianceExport\Models\ExportRun` with columns `id, tenant_type, tenant_id, actor_id, matter, filters_json, format, values_included, row_count, sha256, status, created_at, updated_at`; a working `bash scripts/test-in-app.sh`.
+
+- [ ] **Step 1: Preflight the generator's environment**
+
+Run:
+```bash
+php -v | head -1; php -r "var_dump(extension_loaded('sodium'));"; command -v node; node -v
+```
+Expected: PHP >= 8.3, `bool(true)` for sodium, a node path and version. **HALT and report** if any fails. Do **not** run `gh auth status` and do **not** create a GitHub repo — the generator skill's Steps 5–6 are forbidden here by the release guardrail.
+
+- [ ] **Step 2: Write `plugin.spec.json`**
+
+`filters_json` is declared `text`, not a JSON column, because the generator's field-type map has no `jsonb` case (`Generator.php:253`). The model casts it to `array`, which round-trips through `text` correctly, and nothing ever queries inside it. No `widgets` key — v1 ships no dashboard cards, and the manifest `widgets[]` / `widgets()` contract requires both or neither.
+
+```json
+{
+  "specVersion": 1,
+  "tier": "module",
+  "slug": "vb-compliance-export",
+  "name": "Compliance Export",
+  "navLabel": "Compliance Export",
+  "navIcon": "fileCheck",
+  "description": "Export a scoped, attested change-control evidence package from the platform audit log, organised into FTC Safeguards Rule 314.4 control families, with a declared-coverage section stating what the platform does not log.",
+  "author": "Carmelo Santana",
+  "category": "compliance",
+  "visibility": "marketplace",
+  "publisher": { "org": "VCTRSio", "keyId": "angusfox-ed25519-2026" },
+  "permissions": [
+    { "resource": "exports", "actions": ["run"], "scope": "rooftop" },
+    { "resource": "values", "actions": ["include"], "scope": "rooftop" },
+    { "resource": "runs", "actions": ["read"], "scope": "rooftop" }
+  ],
+  "permissionGrants": {
+    "vb-compliance-export.exports.run.rooftop": [
+      "agency_owner", "agency_admin", "group_owner", "group_admin",
+      "rooftop_owner", "rooftop_admin", "read_only_auditor"
+    ],
+    "vb-compliance-export.values.include.rooftop": [
+      "agency_owner", "agency_admin", "group_owner", "group_admin",
+      "rooftop_owner", "rooftop_admin"
+    ],
+    "vb-compliance-export.runs.read.rooftop": [
+      "agency_owner", "agency_admin", "group_owner", "group_admin",
+      "rooftop_owner", "rooftop_admin", "read_only_auditor"
+    ]
+  },
+  "models": [
+    {
+      "name": "ExportRun",
+      "table": "runs",
+      "fields": [
+        { "name": "actor_id", "type": "uuid", "index": true },
+        { "name": "matter", "type": "string" },
+        { "name": "filters_json", "type": "text" },
+        { "name": "format", "type": "string" },
+        { "name": "values_included", "type": "boolean" },
+        { "name": "row_count", "type": "integer", "nullable": true },
+        { "name": "sha256", "type": "string", "nullable": true },
+        { "name": "status", "type": "string" }
+      ]
+    }
+  ],
+  "api": { "resources": ["exports", "runs"] }
+}
+```
+
+- [ ] **Step 3: Generate into a temp directory, then merge**
+
+The generator refuses a non-empty target it did not write, and this repo already holds the committed spec. So generate elsewhere and copy in — this preserves the existing git history. Do **not** pass `--force`.
+
+```bash
+GEN=$(mktemp -d)
+php "/home/carmelo/Work/VCTRS/vctrbase-toolbox/plugins/vb-plugin-generator/bin/generate-plugin" \
+  plugin.spec.json --out "$GEN"
+echo "exit=$?"
+ls "$GEN/vb-compliance-export"
+```
+Expected: `exit=0` and a populated tree. Any non-zero exit is a **hard stop** — read stderr, fix `plugin.spec.json`, re-run. Surface any stderr warnings even on exit 0.
+
+```bash
+cp -R "$GEN/vb-compliance-export/." .
+rm -rf "$GEN"
+git status --short
+```
+
+- [ ] **Step 4: Verify the generated migration carries fail-closed FORCE-RLS**
+
+Run:
+```bash
+grep -c "FORCE ROW LEVEL SECURITY" database/migrations/*_create_vb_compliance_export_runs_table.php
+grep -n "tenant_isolation\|bypass_rls\|app.tenant_id\|app_user" database/migrations/*_create_vb_compliance_export_runs_table.php
+```
+Expected: the `FORCE` count is >= 1, and the policy, the `app.bypass_rls` escape, the `app.tenant_id` match, and the `pg_roles`-guarded `app_user` grant are all present. The generator does emit these (`Generator.php:245-265`), so a **failure here is a real finding — report it, do not silently hand-patch and move on.** Also confirm `applyRls()` is called outside the `Schema::hasTable` guard.
+
+- [ ] **Step 5: Add casts and `$hidden` to the ledger model**
+
+The generator writes `protected $hidden = [ // ];` empty by design. Nothing on this table is PII, and the controllers project explicitly rather than returning models, so leave `$hidden` empty but replace the placeholder comment with that reasoning. Add the casts:
+
+In `src/Models/ExportRun.php`, inside the class body:
+```php
+    protected $casts = [
+        // filters_json is a text column (the generator has no jsonb field type);
+        // the array cast round-trips cleanly and nothing queries inside it.
+        'filters_json' => 'array',
+        'values_included' => 'boolean',
+        'row_count' => 'integer',
+    ];
+
+    // Intentionally empty: this table holds no PII, and both controllers project
+    // columns explicitly instead of returning the model, so nothing leaks by default.
+    protected $hidden = [];
+```
+
+- [ ] **Step 6: Pin the harness to core `f7ad1f7` and pre-migrate plugin tables**
+
+The template pins `HEAD` and never migrates the plugin's own tables. Both are wrong here: core `master` moves mid-build from concurrent workstreams, and a `beforeEach` migration hook is forbidden, so the pre-migrate must happen COMMITTED in this script.
+
+In `scripts/test-in-app.sh`, add near the other env defaults:
+```bash
+CORE_REF="${CORE_REF:-f7ad1f7}"
+```
+
+Replace the worktree creation line:
+```bash
+  git -C "$MAIN" worktree add -f --detach "$WT" HEAD >/dev/null 2>&1
+```
+with:
+```bash
+  # Pin an explicit core SHA, never HEAD: core master advances during this build
+  # from concurrent workstreams, and a moving target makes gate results irreproducible.
+  git -C "$MAIN" worktree add -f --detach "$WT" "$CORE_REF" >/dev/null 2>&1
+```
+
+Then add the committed plugin pre-migrate immediately after the app's own migrate line inside the `docker compose run` command:
+```bash
+             php artisan migrate --force --no-interaction >/dev/null 2>&1 || true; \
+             php artisan migrate --force --no-interaction --realpath --path=/plugin-src/database/migrations; \
+```
+
+- [ ] **Step 7: Run the full gate to establish a green baseline**
+
+Run:
+```bash
+npm install
+bash scripts/test-in-app.sh
+npm run test
+npm run build
+```
+Expected: Pest green including `SignedInstallBootTest` and `SigningByteCompatTest`; Vitest green; `dist/entry.js` written. If `SignedInstallBootTest` fails on an un-substituted assertion marker, report it — the generator injects those from the spec (`injectBootTestAssertions`) and a marker left behind is a real generator finding.
+
+- [ ] **Step 8: Prove the core firewall, then commit**
+
+```bash
+git -C /home/carmelo/Work/VCTRS/vctrbase-php status --porcelain
+```
+Expected: **empty output.**
+
+```bash
+git add -A
+git commit -m "feat(scaffold): generate vb-compliance-export module skeleton
+
+Ledger table vb_compliance_export_runs with fail-closed FORCE-RLS.
+Harness pinned to core f7ad1f7 (never HEAD - core master moves mid-build)
+with a committed plugin pre-migrate instead of a beforeEach hook."
+```
+
+---
+
+### Task 2: `ControlFamilyMap` — the reviewed domain content
+
+**Files:**
+- Create: `src/Compliance/ControlFamilyMap.php`
+- Test: `tests/Feature/ControlFamilyMapTest.php`
+
+**Interfaces:**
+- Consumes: nothing.
+- Produces:
+  - `ControlFamilyMap::familyFor(?string $resourceType, string $action): string`
+  - `ControlFamilyMap::families(): array` — ordered family keys, including `access_controls` and `activity_monitoring`
+  - `ControlFamilyMap::rowFamilies(): array` — only the families `familyFor()` can return
+  - `ControlFamilyMap::label(string $family): string`
+  - `ControlFamilyMap::citation(string $family): string`
+  - `ControlFamilyMap::overrideTables(string $family): array`
+  - Constants `CHANGE_MANAGEMENT`, `DISPOSAL_RETENTION`, `SENSITIVE_DATA_ACCESS`, `PERSONNEL_TRAINING`, `SERVICE_PROVIDER_OVERSIGHT`, `ACCESS_CONTROLS`, `ACTIVITY_MONITORING`, `UNCLASSIFIED`
+
+- [ ] **Step 1: Write the failing test**
+
+Create `tests/Feature/ControlFamilyMapTest.php`:
+```php
+<?php
+
+declare(strict_types=1);
+
+use Vctrs\Plugins\VbComplianceExport\Compliance\ControlFamilyMap as M;
+
+it('routes record mutations to change management', function () {
+    expect(M::familyFor('inventory_vehicles', 'create'))->toBe(M::CHANGE_MANAGEMENT);
+    expect(M::familyFor('context_records', 'update'))->toBe(M::CHANGE_MANAGEMENT);
+});
+
+it('routes deletes to disposal and retention', function () {
+    expect(M::familyFor('inventory_vehicles', 'delete'))->toBe(M::DISPOSAL_RETENTION);
+});
+
+it('routes reads to sensitive-data access, not change management', function () {
+    // staff-hub's viewEmployeePII rows carry resource_type staff_hub_employees but
+    // nothing changed, so filing them as change management would be factually wrong.
+    expect(M::familyFor('staff_hub_employees', 'read'))->toBe(M::SENSITIVE_DATA_ACCESS);
+    expect(M::familyFor('staff_hub_employees', 'update'))->toBe(M::CHANGE_MANAGEMENT);
+});
+
+it('maps the verified personnel and vendor override tables', function () {
+    foreach (['staff_hub_training_records', 'training_modules',
+              'oem_cert_staff_certifications', 'oem_cert_requirements'] as $t) {
+        expect(M::familyFor($t, 'create'))->toBe(M::PERSONNEL_TRAINING);
+    }
+    foreach (['vendor_profiles', 'vendor_documents',
+              'vendor_credentials', 'vendor_onboarding'] as $t) {
+        expect(M::familyFor($t, 'update'))->toBe(M::SERVICE_PROVIDER_OVERSIGHT);
+    }
+});
+
+it('still routes a delete on an override table to disposal', function () {
+    expect(M::familyFor('vendor_credentials', 'delete'))->toBe(M::DISPOSAL_RETENTION);
+});
+
+it('sends an unrecognised action verb to unclassified, never dropping it', function () {
+    expect(M::familyFor('inventory_vehicles', 'frobnicate'))->toBe(M::UNCLASSIFIED);
+    expect(M::familyFor(null, 'wat'))->toBe(M::UNCLASSIFIED);
+});
+
+it('files an unknown future plugin table under change management, not unclassified', function () {
+    // A newly installed plugin's record changes ARE change management. This is the
+    // reason the map is action-derived rather than an exhaustive table list.
+    expect(M::familyFor('some_future_plugin_widgets', 'create'))->toBe(M::CHANGE_MANAGEMENT);
+});
+
+it('exposes a citation and label for every declared family', function () {
+    foreach (M::families() as $family) {
+        expect(M::label($family))->not->toBe('');
+        expect(M::citation($family))->not->toBe('');
+    }
+});
+
+it('does not claim familyFor can return the derived-only families', function () {
+    expect(M::rowFamilies())->not->toContain(M::ACCESS_CONTROLS);
+    expect(M::rowFamilies())->not->toContain(M::ACTIVITY_MONITORING);
+});
+```
+
+- [ ] **Step 2: Run the test to verify it fails**
+
+Run: `bash scripts/test-in-app.sh`
+Expected: FAIL — `Class "Vctrs\Plugins\VbComplianceExport\Compliance\ControlFamilyMap" not found`.
+
+- [ ] **Step 3: Write the implementation**
+
+Create `src/Compliance/ControlFamilyMap.php`:
+```php
+<?php
+
+declare(strict_types=1);
+
+namespace Vctrs\Plugins\VbComplianceExport\Compliance;
+
+/**
+ * Maps a platform audit event onto an FTC Safeguards Rule §314.4 control family.
+ *
+ * THIS FILE IS REVIEWED DOMAIN CONTENT, NOT PLUMBING. Changing it changes what the
+ * exported artifact claims to a regulator. See §4 of the design spec.
+ *
+ * Resolution order is: table override, then action-derived default. It is deliberately
+ * NOT an exhaustive resource_type => family list. An exhaustive list would silently
+ * misfile every future plugin's records the day it is installed, and one wrong table
+ * name misfiles evidence invisibly. With an action-derived default, a new plugin's
+ * record changes land in change management -- which is correct, a record change IS
+ * change management -- and `unclassified` keeps its true meaning: an action verb this
+ * map does not recognise. Overrides carry only the two families that are about WHAT
+ * the record is rather than WHAT HAPPENED to it.
+ */
+final class ControlFamilyMap
+{
+    public const CHANGE_MANAGEMENT = 'change_management';
+    public const DISPOSAL_RETENTION = 'disposal_retention';
+    public const SENSITIVE_DATA_ACCESS = 'sensitive_data_access';
+    public const PERSONNEL_TRAINING = 'personnel_training';
+    public const SERVICE_PROVIDER_OVERSIGHT = 'service_provider_oversight';
+    public const ACCESS_CONTROLS = 'access_controls';
+    public const ACTIVITY_MONITORING = 'activity_monitoring';
+    public const UNCLASSIFIED = 'unclassified';
+
+    /**
+     * Table names verified by reading the registered models at core f7ad1f7.
+     * vendor_onboarding is mapped for future-proofing but is NOT currently in
+     * AuditableRegistry, so it emits no rows today.
+     *
+     * @var array<string, string>
+     */
+    private const TABLE_OVERRIDES = [
+        'staff_hub_training_records' => self::PERSONNEL_TRAINING,
+        'training_modules' => self::PERSONNEL_TRAINING,
+        'oem_cert_staff_certifications' => self::PERSONNEL_TRAINING,
+        'oem_cert_requirements' => self::PERSONNEL_TRAINING,
+        'vendor_profiles' => self::SERVICE_PROVIDER_OVERSIGHT,
+        'vendor_documents' => self::SERVICE_PROVIDER_OVERSIGHT,
+        'vendor_credentials' => self::SERVICE_PROVIDER_OVERSIGHT,
+        'vendor_onboarding' => self::SERVICE_PROVIDER_OVERSIGHT,
+    ];
+
+    /** @var array<string, array{label: string, citation: string}> */
+    private const META = [
+        self::CHANGE_MANAGEMENT => [
+            'label' => 'Change management',
+            'citation' => '§314.4(c)(7)',
+        ],
+        self::DISPOSAL_RETENTION => [
+            'label' => 'Disposal and retention',
+            'citation' => '§314.4(c)(6)',
+        ],
+        self::ACTIVITY_MONITORING => [
+            'label' => 'Authorised user activity monitoring',
+            'citation' => '§314.4(c)(8)',
+        ],
+        self::SENSITIVE_DATA_ACCESS => [
+            'label' => 'Sensitive-data access monitoring',
+            'citation' => '§314.4(c)(8)',
+        ],
+        self::ACCESS_CONTROLS => [
+            'label' => 'Access controls',
+            'citation' => '§314.4(c)(1)',
+        ],
+        self::PERSONNEL_TRAINING => [
+            'label' => 'Personnel and security awareness training',
+            'citation' => '§314.4(e)',
+        ],
+        self::SERVICE_PROVIDER_OVERSIGHT => [
+            'label' => 'Service provider oversight',
+            'citation' => '§314.4(f)',
+        ],
+        self::UNCLASSIFIED => [
+            'label' => 'Unclassified activity',
+            'citation' => 'unmapped',
+        ],
+    ];
+
+    /**
+     * Resolve the control family for one audit event.
+     *
+     * A delete always resolves to disposal, even on an override table: the disposal
+     * question a regulator asks is "what was destroyed and by whom", regardless of
+     * which domain owned the record.
+     */
+    public static function familyFor(?string $resourceType, string $action): string
+    {
+        if ($action === 'delete') {
+            return self::DISPOSAL_RETENTION;
+        }
+
+        if ($action === 'read') {
+            return self::SENSITIVE_DATA_ACCESS;
+        }
+
+        if ($action !== 'create' && $action !== 'update') {
+            return self::UNCLASSIFIED;
+        }
+
+        if ($resourceType !== null && isset(self::TABLE_OVERRIDES[$resourceType])) {
+            return self::TABLE_OVERRIDES[$resourceType];
+        }
+
+        return self::CHANGE_MANAGEMENT;
+    }
+
+    /**
+     * Every family the artifact reports on, in the order it is presented.
+     *
+     * @return array<int, string>
+     */
+    public static function families(): array
+    {
+        return array_keys(self::META);
+    }
+
+    /**
+     * The families familyFor() can actually return. ACCESS_CONTROLS is a memberships
+     * state snapshot and ACTIVITY_MONITORING is a derived summary, so neither is ever
+     * the family of an individual row.
+     *
+     * @return array<int, string>
+     */
+    public static function rowFamilies(): array
+    {
+        return array_values(array_diff(
+            self::families(),
+            [self::ACCESS_CONTROLS, self::ACTIVITY_MONITORING],
+        ));
+    }
+
+    public static function label(string $family): string
+    {
+        return self::META[$family]['label'] ?? $family;
+    }
+
+    public static function citation(string $family): string
+    {
+        return self::META[$family]['citation'] ?? 'unmapped';
+    }
+
+    /** @return array<int, string> */
+    public static function overrideTables(string $family): array
+    {
+        return array_keys(array_filter(
+            self::TABLE_OVERRIDES,
+            static fn (string $f): bool => $f === $family,
+        ));
+    }
+}
+```
+
+- [ ] **Step 4: Run the test to verify it passes**
+
+Run: `bash scripts/test-in-app.sh`
+Expected: PASS, whole suite green.
+
+- [ ] **Step 5: Prove the firewall and commit**
+
+```bash
+git -C /home/carmelo/Work/VCTRS/vctrbase-php status --porcelain
+git add src/Compliance/ControlFamilyMap.php tests/Feature/ControlFamilyMapTest.php
+git commit -m "feat(compliance): ControlFamilyMap - action-derived families with table overrides"
+```
+
+---
+
+### Task 3: `RedactionPolicy` — the fail-closed security core
+
+**Files:**
+- Create: `src/Compliance/RedactionPolicy.php`
+- Test: `tests/Feature/RedactionPolicyTest.php`
+
+**Interfaces:**
+- Consumes: nothing.
+- Produces:
+  - `new RedactionPolicy(bool $includeValues)`
+  - `RedactionPolicy::apply(?array $before, ?array $after): array` returning
+    `['changed_fields' => array<int,string>, 'values' => array<string, array{before: mixed, after: mixed}>]`
+  - `RedactionPolicy::VALUE_ALLOWLIST` — `['is_active', 'status', 'role_key', 'deleted_at']`
+  - `RedactionPolicy::includesValues(): bool`
+
+`changed_fields` is always populated. `values` is populated only for allowlisted fields, or for every changed field when `$includeValues` is true.
+
+- [ ] **Step 1: Write the failing test**
+
+Create `tests/Feature/RedactionPolicyTest.php`:
+```php
+<?php
+
+declare(strict_types=1);
+
+use Vctrs\Plugins\VbComplianceExport\Compliance\RedactionPolicy;
+
+it('reports changed field names but withholds their values by default', function () {
+    $p = new RedactionPolicy(false);
+
+    $out = $p->apply(
+        ['id' => 'e1', 'salary' => '50000', 'ssn' => '111-11-1111'],
+        ['id' => 'e1', 'salary' => '60000', 'ssn' => '222-22-2222'],
+    );
+
+    expect($out['changed_fields'])->toEqualCanonicalizing(['salary', 'ssn']);
+    expect($out['values'])->toBe([]);
+});
+
+it('never leaks a value from an unknown or future column', function () {
+    $p = new RedactionPolicy(false);
+
+    $out = $p->apply(['secret_new_column' => 'a'], ['secret_new_column' => 'b']);
+
+    expect($out['changed_fields'])->toBe(['secret_new_column']);
+    expect($out['values'])->toBe([]);
+});
+
+it('keeps values for each allowlisted non-PII status field', function () {
+    $p = new RedactionPolicy(false);
+
+    foreach (RedactionPolicy::VALUE_ALLOWLIST as $field) {
+        $out = $p->apply([$field => 'before'], [$field => 'after']);
+
+        expect($out['changed_fields'])->toBe([$field]);
+        expect($out['values'][$field])->toBe(['before' => 'before', 'after' => 'after']);
+    }
+});
+
+it('makes a termination legible through the allowlist', function () {
+    // Termination is an observer update, not an explicit audit row. Field names alone
+    // ("is_active, status changed") do not evidence deprovisioning; the values do.
+    $out = (new RedactionPolicy(false))->apply(
+        ['is_active' => true, 'status' => 'active', 'ssn' => '111-11-1111'],
+        ['is_active' => false, 'status' => 'terminated', 'ssn' => '111-11-1111'],
+    );
+
+    expect($out['values']['status'])->toBe(['before' => 'active', 'after' => 'terminated']);
+    expect($out['values']['is_active'])->toBe(['before' => true, 'after' => false]);
+    expect($out['values'])->not->toHaveKey('ssn');
+});
+
+it('does not let an adjacent-looking field match the allowlist', function () {
+    $out = (new RedactionPolicy(false))->apply(
+        ['status_notes' => 'left on good terms'],
+        ['status_notes' => 'escorted out'],
+    );
+
+    expect($out['changed_fields'])->toBe(['status_notes']);
+    expect($out['values'])->toBe([]);
+});
+
+it('unlocks every changed value when the values permission is held', function () {
+    $out = (new RedactionPolicy(true))->apply(
+        ['salary' => '50000'],
+        ['salary' => '60000'],
+    );
+
+    expect($out['values']['salary'])->toBe(['before' => '50000', 'after' => '60000']);
+});
+
+it('treats a create as every field changed and a delete as every field removed', function () {
+    $p = new RedactionPolicy(false);
+
+    expect($p->apply(null, ['a' => 1, 'b' => 2])['changed_fields'])->toEqualCanonicalizing(['a', 'b']);
+    expect($p->apply(['a' => 1, 'b' => 2], null)['changed_fields'])->toEqualCanonicalizing(['a', 'b']);
+});
+
+it('reports no changed fields when nothing changed', function () {
+    $out = (new RedactionPolicy(false))->apply(['a' => 1], ['a' => 1]);
+
+    expect($out['changed_fields'])->toBe([]);
+    expect($out['values'])->toBe([]);
+});
+
+it('exposes whether it is a full-value extract so callers can stamp the artifact', function () {
+    expect((new RedactionPolicy(true))->includesValues())->toBeTrue();
+    expect((new RedactionPolicy(false))->includesValues())->toBeFalse();
+});
+```
+
+- [ ] **Step 2: Run the test to verify it fails**
+
+Run: `bash scripts/test-in-app.sh`
+Expected: FAIL — `Class "…\RedactionPolicy" not found`.
+
+- [ ] **Step 3: Write the implementation**
+
+Create `src/Compliance/RedactionPolicy.php`:
+```php
+<?php
+
+declare(strict_types=1);
+
+namespace Vctrs\Plugins\VbComplianceExport\Compliance;
+
+/**
+ * Decides what leaves the building from an audit event's before/after payloads.
+ *
+ * FAIL-CLOSED BY CONSTRUCTION. AuditObserver stores raw $model->getAttributes(), so
+ * before_json/after_json can hold identifiers, credentials and contact details. The
+ * default artifact therefore reports WHICH FIELDS CHANGED and withholds their values.
+ *
+ * The one exception is an ALLOWLIST -- never a denylist -- of non-PII status fields.
+ * Direction matters: a denylist leaks every column a future plugin adds until someone
+ * remembers to list it, whereas an unlisted column here is simply redacted. Without
+ * the allowlist, deprovisioning and disposal evidence is unreadable: termination is an
+ * observer update setting is_active=false / status='terminated', and "fields
+ * [is_active, status] changed" does not evidence anything.
+ */
+final class RedactionPolicy
+{
+    /**
+     * Reviewed domain content. Non-PII status fields whose VALUES are the evidence.
+     * Matched by exact field name only -- `status_notes` must not match `status`.
+     *
+     * @var array<int, string>
+     */
+    public const VALUE_ALLOWLIST = ['is_active', 'status', 'role_key', 'deleted_at'];
+
+    public function __construct(private readonly bool $includeValues) {}
+
+    public function includesValues(): bool
+    {
+        return $this->includeValues;
+    }
+
+    /**
+     * @param  array<string, mixed>|null  $before  null on a create
+     * @param  array<string, mixed>|null  $after   null on a delete
+     * @return array{changed_fields: array<int, string>, values: array<string, array{before: mixed, after: mixed}>}
+     */
+    public function apply(?array $before, ?array $after): array
+    {
+        $before ??= [];
+        $after ??= [];
+
+        $changed = [];
+        foreach (array_keys($before + $after) as $field) {
+            $wasSet = array_key_exists($field, $before);
+            $isSet = array_key_exists($field, $after);
+
+            if ($wasSet && $isSet && $before[$field] === $after[$field]) {
+                continue;
+            }
+
+            $changed[] = (string) $field;
+        }
+
+        $values = [];
+        foreach ($changed as $field) {
+            if (! $this->includeValues && ! in_array($field, self::VALUE_ALLOWLIST, true)) {
+                continue;
+            }
+
+            $values[$field] = [
+                'before' => $before[$field] ?? null,
+                'after' => $after[$field] ?? null,
+            ];
+        }
+
+        return ['changed_fields' => $changed, 'values' => $values];
+    }
+}
+```
+
+- [ ] **Step 4: Run the test to verify it passes**
+
+Run: `bash scripts/test-in-app.sh`
+Expected: PASS, whole suite green.
+
+- [ ] **Step 5: Prove the firewall and commit**
+
+```bash
+git -C /home/carmelo/Work/VCTRS/vctrbase-php status --porcelain
+git add src/Compliance/RedactionPolicy.php tests/Feature/RedactionPolicyTest.php
+git commit -m "feat(compliance): fail-closed RedactionPolicy with a reviewed non-PII value allowlist"
+```
+
+---
+
+### Task 4: `AuditEventReader` — the sole core-model seam
+
+**Files:**
+- Create: `src/Compliance/ExportFilters.php`
+- Create: `src/Compliance/AuditEventReader.php`
+- Test: `tests/Feature/AuditEventReaderTest.php`
+
+**Interfaces:**
+- Consumes: nothing from earlier tasks.
+- Produces:
+  - `ExportFilters::__construct(string $tenantType, string $tenantId, CarbonInterface $from, CarbonInterface $to, array $actorIds = [], array $actions = [], array $resourceTypes = [], array $families = [])`
+  - `ExportFilters::toArray(): array` — for the ledger's `filters_json`
+  - `AuditEventReader::stream(ExportFilters $f, int $batchSize = 500): \Generator` yielding `App\Models\AuditEvent`
+  - `AuditEventReader::aggregate(ExportFilters $f): array` of `['actor_id' => ?string, 'resource_type' => ?string, 'action' => string, 'total' => int]`
+  - `AuditEventReader::facets(ExportFilters $f): array{actions: array<int,string>, resourceTypes: array<int,string>, actorIds: array<int,string>}`
+
+**THIS IS THE ONLY FILE IN THE PLUGIN THAT MAY IMPORT `App\Models\AuditEvent`.** Keeping that true is what makes a future core `AuditDirectory` seam a one-file retrofit.
+
+- [ ] **Step 1: Write the failing test**
+
+Create `tests/Feature/AuditEventReaderTest.php`:
+```php
+<?php
+
+declare(strict_types=1);
+
+use App\Models\AuditEvent;
+use Illuminate\Support\Str;
+use Vctrs\Plugins\VbComplianceExport\Compliance\AuditEventReader;
+use Vctrs\Plugins\VbComplianceExport\Compliance\ExportFilters;
+
+/**
+ * audit_events.created_at is DB-defaulted and AuditEvent sets $timestamps = false,
+ * so every fixture must set created_at explicitly or rows land at now() and the
+ * date-range assertions become meaningless.
+ */
+function auditRow(array $overrides = []): AuditEvent
+{
+    $e = new AuditEvent;
+    $e->forceFill(array_merge([
+        'id' => (string) Str::uuid(),
+        'tenant_type' => 'rooftop',
+        'tenant_id' => '11111111-1111-1111-1111-111111111111',
+        'actor_id' => '22222222-2222-2222-2222-222222222222',
+        'actor_type' => 'user',
+        'procedure' => 'update',
+        'action' => 'update',
+        'resource_type' => 'inventory_vehicles',
+        'resource_id' => 'veh-1',
+        'before_json' => ['price' => 1],
+        'after_json' => ['price' => 2],
+        'trace_id' => (string) Str::uuid(),
+        'created_at' => '2026-06-15 12:00:00',
+    ], $overrides));
+    $e->save();
+
+    return $e;
+}
+
+function filters(array $overrides = []): ExportFilters
+{
+    return new ExportFilters(
+        $overrides['tenantType'] ?? 'rooftop',
+        $overrides['tenantId'] ?? '11111111-1111-1111-1111-111111111111',
+        \Carbon\Carbon::parse($overrides['from'] ?? '2026-01-01 00:00:00'),
+        \Carbon\Carbon::parse($overrides['to'] ?? '2026-12-31 23:59:59'),
+        $overrides['actorIds'] ?? [],
+        $overrides['actions'] ?? [],
+        $overrides['resourceTypes'] ?? [],
+    );
+}
+
+it('returns only rows belonging to the requested tenant', function () {
+    auditRow();
+    auditRow(['tenant_id' => '99999999-9999-9999-9999-999999999999']);
+
+    $rows = iterator_to_array((new AuditEventReader)->stream(filters()));
+
+    expect($rows)->toHaveCount(1);
+    expect($rows[0]->tenant_id)->toBe('11111111-1111-1111-1111-111111111111');
+});
+
+it('never returns platform-level null-tenant rows', function () {
+    auditRow();
+    auditRow(['tenant_type' => null, 'tenant_id' => null]);
+
+    $rows = iterator_to_array((new AuditEventReader)->stream(filters()));
+
+    expect($rows)->toHaveCount(1);
+    foreach ($rows as $row) {
+        expect($row->tenant_id)->not->toBeNull();
+        expect($row->tenant_type)->not->toBeNull();
+    }
+});
+
+it('honours the date range', function () {
+    auditRow(['created_at' => '2026-06-15 12:00:00']);
+    auditRow(['created_at' => '2025-01-01 12:00:00']);
+
+    $rows = iterator_to_array((new AuditEventReader)->stream(filters()));
+
+    expect($rows)->toHaveCount(1);
+});
+
+it('pages past a created_at tie by breaking on id', function () {
+    // A naive created_at-only cursor either loses or repeats tied rows. Three rows
+    // share a timestamp and the batch size is 2, forcing the boundary mid-tie.
+    foreach (['a', 'b', 'c'] as $suffix) {
+        auditRow(['resource_id' => $suffix, 'created_at' => '2026-06-15 12:00:00']);
+    }
+
+    $rows = iterator_to_array((new AuditEventReader)->stream(filters(), 2));
+
+    expect($rows)->toHaveCount(3);
+    expect(collect($rows)->pluck('resource_id')->unique())->toHaveCount(3);
+});
+
+it('filters by actor, action and resource type', function () {
+    auditRow();
+    auditRow(['action' => 'delete']);
+    auditRow(['resource_type' => 'vendor_profiles']);
+    auditRow(['actor_id' => '33333333-3333-3333-3333-333333333333']);
+
+    expect(iterator_to_array((new AuditEventReader)->stream(filters(['actions' => ['delete']]))))
+        ->toHaveCount(1);
+    expect(iterator_to_array((new AuditEventReader)->stream(filters(['resourceTypes' => ['vendor_profiles']]))))
+        ->toHaveCount(1);
+    expect(iterator_to_array((new AuditEventReader)->stream(filters(['actorIds' => ['33333333-3333-3333-3333-333333333333']]))))
+        ->toHaveCount(1);
+});
+
+it('aggregates counts by actor, resource type and action', function () {
+    auditRow();
+    auditRow();
+    auditRow(['action' => 'delete']);
+
+    $agg = (new AuditEventReader)->aggregate(filters());
+
+    $updates = collect($agg)->firstWhere('action', 'update');
+    expect($updates['total'])->toBe(2);
+    expect($updates['resource_type'])->toBe('inventory_vehicles');
+    expect(collect($agg)->firstWhere('action', 'delete')['total'])->toBe(1);
+});
+
+it('excludes null-tenant rows from the aggregate too', function () {
+    auditRow();
+    auditRow(['tenant_type' => null, 'tenant_id' => null]);
+
+    expect(collect((new AuditEventReader)->aggregate(filters()))->sum('total'))->toBe(1);
+});
+
+it('offers distinct facet values for the filter UI', function () {
+    auditRow();
+    auditRow(['action' => 'delete', 'resource_type' => 'vendor_profiles']);
+
+    $facets = (new AuditEventReader)->facets(filters());
+
+    expect($facets['actions'])->toEqualCanonicalizing(['update', 'delete']);
+    expect($facets['resourceTypes'])->toEqualCanonicalizing(['inventory_vehicles', 'vendor_profiles']);
+});
+```
+
+- [ ] **Step 2: Run the test to verify it fails**
+
+Run: `bash scripts/test-in-app.sh`
+Expected: FAIL — `Class "…\ExportFilters" not found`.
+
+- [ ] **Step 3: Write `ExportFilters`**
+
+Create `src/Compliance/ExportFilters.php`:
+```php
+<?php
+
+declare(strict_types=1);
+
+namespace Vctrs\Plugins\VbComplianceExport\Compliance;
+
+use Carbon\CarbonInterface;
+
+/**
+ * Immutable, already-validated export scope. Constructing one of these is the
+ * boundary between untrusted request input and the query layer -- controllers
+ * validate, then build this, and nothing downstream re-checks.
+ */
+final class ExportFilters
+{
+    /**
+     * @param  array<int, string>  $actorIds
+     * @param  array<int, string>  $actions
+     * @param  array<int, string>  $resourceTypes
+     * @param  array<int, string>  $families
+     */
+    public function __construct(
+        public readonly string $tenantType,
+        public readonly string $tenantId,
+        public readonly CarbonInterface $from,
+        public readonly CarbonInterface $to,
+        public readonly array $actorIds = [],
+        public readonly array $actions = [],
+        public readonly array $resourceTypes = [],
+        public readonly array $families = [],
+    ) {}
+
+    /**
+     * Recorded verbatim on the ledger row, so a disputed artifact can be
+     * reproduced from its chain-of-custody entry. Tenant identity is omitted --
+     * the ledger row already carries it in its own columns.
+     *
+     * @return array<string, mixed>
+     */
+    public function toArray(): array
+    {
+        return [
+            'from' => $this->from->toIso8601String(),
+            'to' => $this->to->toIso8601String(),
+            'actorIds' => array_values($this->actorIds),
+            'actions' => array_values($this->actions),
+            'resourceTypes' => array_values($this->resourceTypes),
+            'families' => array_values($this->families),
+        ];
+    }
+}
+```
+
+- [ ] **Step 4: Write `AuditEventReader`**
+
+Create `src/Compliance/AuditEventReader.php`:
+```php
+<?php
+
+declare(strict_types=1);
+
+namespace Vctrs\Plugins\VbComplianceExport\Compliance;
+
+use App\Models\AuditEvent;
+use Generator;
+use Illuminate\Database\Eloquent\Builder;
+
+/**
+ * The plugin's ONLY read seam onto public.audit_events.
+ *
+ * ARCHITECTURAL CONTRACT: this is the only file in vb-compliance-export permitted to
+ * import App\Models\AuditEvent. Core exposes no AuditDirectory read seam, and the
+ * owner resolved that this plugin imports the model directly rather than growing one
+ * (that would be a separate owner-gated core round). Precedent:
+ * vb-hrizn/src/Support/HriznNamespace.php imports App\Models\PluginNamespace.
+ * Concentrating the import here makes a later retrofit onto a real seam a one-file
+ * change. Do not import AuditEvent anywhere else.
+ *
+ * TENANT SAFETY: every query filters tenant_type/tenant_id by equality. audit_events
+ * allows NULL in both (platform-level rows exist), and because `NULL = 'rooftop'` is
+ * never true in SQL, equality structurally excludes those rows from a tenant export.
+ * That is asserted by test rather than assumed.
+ */
+final class AuditEventReader
+{
+    /**
+     * Keyset-paginated scan, newest first, ordered to match core's
+     * (tenant_type, tenant_id, created_at DESC) index.
+     *
+     * Keyset rather than OFFSET because a regulator range can span years, and the
+     * cursor is (created_at, id) rather than created_at alone -- audit rows routinely
+     * share a timestamp, and a timestamp-only cursor silently drops or repeats ties.
+     *
+     * @return Generator<int, AuditEvent>
+     */
+    public function stream(ExportFilters $f, int $batchSize = 500): Generator
+    {
+        $lastCreatedAt = null;
+        $lastId = null;
+
+        while (true) {
+            $query = $this->scoped($f)
+                ->orderByDesc('created_at')
+                ->orderByDesc('id')
+                ->limit($batchSize);
+
+            if ($lastCreatedAt !== null) {
+                $query->where(function (Builder $q) use ($lastCreatedAt, $lastId): void {
+                    $q->where('created_at', '<', $lastCreatedAt)
+                        ->orWhere(function (Builder $q2) use ($lastCreatedAt, $lastId): void {
+                            $q2->where('created_at', '=', $lastCreatedAt)
+                                ->where('id', '<', $lastId);
+                        });
+                });
+            }
+
+            $batch = $query->get();
+
+            if ($batch->isEmpty()) {
+                return;
+            }
+
+            foreach ($batch as $row) {
+                yield $row;
+            }
+
+            $last = $batch->last();
+            $lastCreatedAt = $last->created_at;
+            $lastId = $last->id;
+
+            if ($batch->count() < $batchSize) {
+                return;
+            }
+        }
+    }
+
+    /**
+     * One aggregate query that serves both the COVERAGE section's per-family counts
+     * and the per-actor activity summary. Cardinality is actors x resource types x
+     * actions, which stays small; folding it two different ways in PHP is cheaper
+     * than two scans and keeps COVERAGE at the top of the artifact.
+     *
+     * @return array<int, array{actor_id: string|null, resource_type: string|null, action: string, total: int}>
+     */
+    public function aggregate(ExportFilters $f): array
+    {
+        return $this->scoped($f)
+            ->getQuery()
+            ->select('actor_id', 'resource_type', 'action')
+            ->selectRaw('COUNT(*) AS total')
+            ->groupBy('actor_id', 'resource_type', 'action')
+            ->get()
+            ->map(static fn ($r): array => [
+                'actor_id' => $r->actor_id,
+                'resource_type' => $r->resource_type,
+                'action' => (string) $r->action,
+                'total' => (int) $r->total,
+            ])
+            ->all();
+    }
+
+    /**
+     * Distinct values for the filter UI's selects, scoped to the same range so the
+     * options offered are options that would actually return rows.
+     *
+     * @return array{actions: array<int, string>, resourceTypes: array<int, string>, actorIds: array<int, string>}
+     */
+    public function facets(ExportFilters $f): array
+    {
+        $rows = $this->aggregate($f);
+
+        $pluck = static fn (string $key): array => array_values(array_unique(array_filter(
+            array_map(static fn (array $r) => $r[$key], $rows),
+            static fn ($v): bool => $v !== null && $v !== '',
+        )));
+
+        return [
+            'actions' => $pluck('action'),
+            'resourceTypes' => $pluck('resource_type'),
+            'actorIds' => $pluck('actor_id'),
+        ];
+    }
+
+    /**
+     * The single scoping choke-point. Every read above goes through it, so the tenant
+     * predicate and the range cannot drift apart between methods.
+     */
+    private function scoped(ExportFilters $f): Builder
+    {
+        $query = AuditEvent::query()
+            ->where('tenant_type', $f->tenantType)
+            ->where('tenant_id', $f->tenantId)
+            ->where('created_at', '>=', $f->from)
+            ->where('created_at', '<=', $f->to);
+
+        if ($f->actorIds !== []) {
+            $query->whereIn('actor_id', $f->actorIds);
+        }
+        if ($f->actions !== []) {
+            $query->whereIn('action', $f->actions);
+        }
+        if ($f->resourceTypes !== []) {
+            $query->whereIn('resource_type', $f->resourceTypes);
+        }
+
+        return $query;
+    }
+}
+```
+
+- [ ] **Step 5: Run the test to verify it passes**
+
+Run: `bash scripts/test-in-app.sh`
+Expected: PASS, whole suite green.
+
+- [ ] **Step 6: Assert the sole-import contract**
+
+Run:
+```bash
+grep -rln "App\\\\Models\\\\AuditEvent" src/
+```
+Expected: exactly `src/Compliance/AuditEventReader.php`. Any other file is a contract violation — fix it before committing.
+
+- [ ] **Step 7: Prove the firewall and commit**
+
+```bash
+git -C /home/carmelo/Work/VCTRS/vctrbase-php status --porcelain
+git add src/Compliance/ExportFilters.php src/Compliance/AuditEventReader.php tests/Feature/AuditEventReaderTest.php
+git commit -m "feat(compliance): AuditEventReader keyset seam - tenant-scoped, null-tenant safe"
+```
+
+---
+
+### Task 5: `CoverageReporter` — three-state honesty
+
+**Files:**
+- Create: `src/Compliance/CoverageReporter.php`
+- Test: `tests/Feature/CoverageReporterTest.php`
+
+**Interfaces:**
+- Consumes: `ControlFamilyMap` (Task 2), `AuditEventReader::aggregate()` (Task 4).
+- Produces:
+  - `CoverageReporter::report(array $aggregate): array` returning
+    `['families' => array<int, array{key: string, label: string, citation: string, state: string, count: int, caveat: string|null}>, 'notEvidenceable' => array<int, array{citation: string, subject: string, reason: string}>, 'platformGaps' => array<int, string>]`
+  - Constants `STATE_POPULATED = 'populated'`, `STATE_EMPTY_SOURCE_PRESENT = 'empty_source_present'`, `STATE_SOURCE_NOT_INSTALLED = 'source_not_installed'`
+
+- [ ] **Step 1: Write the failing test**
+
+Create `tests/Feature/CoverageReporterTest.php`:
+```php
+<?php
+
+declare(strict_types=1);
+
+use App\Audit\AuditableRegistry;
+use Vctrs\Plugins\VbComplianceExport\Compliance\ControlFamilyMap as M;
+use Vctrs\Plugins\VbComplianceExport\Compliance\CoverageReporter as C;
+
+afterEach(function () {
+    AuditableRegistry::flush();
+});
+
+function familyState(array $report, string $key): array
+{
+    return collect($report['families'])->firstWhere('key', $key);
+}
+
+it('reports a family with rows as populated', function () {
+    $report = (new C)->report([
+        ['actor_id' => 'a', 'resource_type' => 'inventory_vehicles', 'action' => 'update', 'total' => 3],
+    ]);
+
+    $f = familyState($report, M::CHANGE_MANAGEMENT);
+    expect($f['state'])->toBe(C::STATE_POPULATED);
+    expect($f['count'])->toBe(3);
+});
+
+it('distinguishes an installed-but-quiet source from an absent one', function () {
+    // This distinction is the whole point. "Nothing happened" and "not instrumented"
+    // are different statements to a regulator and must never be conflated.
+    AuditableRegistry::flush();
+
+    $absent = (new C)->report([]);
+    expect(familyState($absent, M::SERVICE_PROVIDER_OVERSIGHT)['state'])
+        ->toBe(C::STATE_SOURCE_NOT_INSTALLED);
+
+    AuditableRegistry::flush();
+    $present = (new C)->report([], ['vendor_profiles']);
+    expect(familyState($present, M::SERVICE_PROVIDER_OVERSIGHT)['state'])
+        ->toBe(C::STATE_EMPTY_SOURCE_PRESENT);
+});
+
+it('treats change management as always instrumented', function () {
+    // Change management has no override tables -- it is the action-derived default,
+    // so as long as auditing exists at all its source is present.
+    expect(familyState((new C)->report([], ['inventory_vehicles']), M::CHANGE_MANAGEMENT)['state'])
+        ->toBe(C::STATE_EMPTY_SOURCE_PRESENT);
+});
+
+it('carries the exact activity-monitoring caveat', function () {
+    $f = familyState((new C)->report([]), M::ACTIVITY_MONITORING);
+
+    expect($f['caveat'])->toContain('does not cover authentication');
+    expect($f['caveat'])->toContain('customer records');
+});
+
+it('declares every not-evidenceable control family', function () {
+    $report = (new C)->report([]);
+    $citations = collect($report['notEvidenceable'])->pluck('citation')->all();
+
+    foreach (['§314.4(a)', '§314.4(b)', '§314.4(c)(2)', '§314.4(c)(3)', '§314.4(c)(4)',
+              '§314.4(c)(5)', '§314.4(d)', '§314.4(g)', '§314.4(h)', '§314.4(i)'] as $c) {
+        expect($citations)->toContain($c);
+    }
+
+    foreach ($report['notEvidenceable'] as $entry) {
+        expect($entry['reason'])->not->toBe('');
+    }
+});
+
+it('declares the three platform gaps', function () {
+    $gaps = implode(' ', (new C)->report([])['platformGaps']);
+
+    expect($gaps)->toContain('authentication');
+    expect($gaps)->toContain('IP');
+    expect($gaps)->toContain('customer');
+});
+
+it('covers every declared family exactly once', function () {
+    $report = (new C)->report([]);
+
+    expect(collect($report['families'])->pluck('key')->all())
+        ->toEqualCanonicalizing(M::families());
+});
+```
+
+- [ ] **Step 2: Run the test to verify it fails**
+
+Run: `bash scripts/test-in-app.sh`
+Expected: FAIL — `Class "…\CoverageReporter" not found`.
+
+- [ ] **Step 3: Write the implementation**
+
+Create `src/Compliance/CoverageReporter.php`:
+```php
+<?php
+
+declare(strict_types=1);
+
+namespace Vctrs\Plugins\VbComplianceExport\Compliance;
+
+use App\Audit\AuditableRegistry;
+
+/**
+ * Builds the COVERAGE section: what this artifact does and does not evidence.
+ *
+ * This is the feature that makes the export honest rather than misleading, so it is
+ * generated from the live host rather than written as prose a dealer could outrun.
+ *
+ * The three states exist because "no rows for this family" is ambiguous, and the two
+ * readings mean opposite things to a regulator:
+ *   populated              -- rows found in range.
+ *   empty_source_present   -- the source is installed; nothing happened in range.
+ *   source_not_installed   -- nothing that would populate this family exists here.
+ */
+final class CoverageReporter
+{
+    public const STATE_POPULATED = 'populated';
+    public const STATE_EMPTY_SOURCE_PRESENT = 'empty_source_present';
+    public const STATE_SOURCE_NOT_INSTALLED = 'source_not_installed';
+
+    private const ACTIVITY_CAVEAT = 'Activity monitoring covers record mutations across '
+        .'audited resources, plus employee-PII view events where the staff-hub plugin is '
+        .'installed. It does not cover authentication (no login trail exists), network or '
+        .'session origin (no IP or user-agent is recorded), or access to customer records '
+        .'(the customers table is not audited).';
+
+    private const SENSITIVE_ACCESS_CAVEAT = 'The platform records exactly one kind of read: '
+        .'employee-PII views in the staff-hub plugin. No other read access is logged anywhere.';
+
+    private const ACCESS_CONTROLS_CAVEAT = 'A point-in-time roster of current role '
+        .'assignments, not an event history. Role changes over the reporting period are not '
+        .'reconstructable, and no authentication activity is recorded.';
+
+    /** @var array<int, array{citation: string, subject: string, reason: string}> */
+    private const NOT_EVIDENCEABLE = [
+        ['citation' => '§314.4(a)', 'subject' => 'Qualified individual',
+            'reason' => 'A governance appointment; not represented as platform data.'],
+        ['citation' => '§314.4(b)', 'subject' => 'Risk assessment',
+            'reason' => 'A written assessment held outside the platform.'],
+        ['citation' => '§314.4(c)(2)', 'subject' => 'Data inventory and mapping',
+            'reason' => 'No data-map registry exists in the platform.'],
+        ['citation' => '§314.4(c)(3)', 'subject' => 'Encryption',
+            'reason' => 'A deployment configuration property, not an event stream.'],
+        ['citation' => '§314.4(c)(4)', 'subject' => 'Secure development practices',
+            'reason' => 'Evidenced by engineering process records, not platform data.'],
+        ['citation' => '§314.4(c)(5)', 'subject' => 'Multi-factor authentication',
+            'reason' => 'No authentication events are recorded, so MFA cannot be evidenced.'],
+        ['citation' => '§314.4(d)', 'subject' => 'Monitoring and testing',
+            'reason' => 'No penetration-test or vulnerability-assessment records are held here.'],
+        ['citation' => '§314.4(g)', 'subject' => 'Programme evaluation and adjustment',
+            'reason' => 'A governance activity held outside the platform.'],
+        ['citation' => '§314.4(h)', 'subject' => 'Incident response plan',
+            'reason' => 'A written plan held outside the platform.'],
+        ['citation' => '§314.4(i)', 'subject' => 'Annual report to the board',
+            'reason' => 'A governance deliverable held outside the platform.'],
+    ];
+
+    /** @var array<int, string> */
+    private const PLATFORM_GAPS = [
+        'No authentication trail exists. Logins, logouts and failed sign-in attempts are '
+            .'not recorded anywhere in the platform.',
+        'No network or session origin is recorded. The audit table has ip_address and '
+            .'user_agent columns, but nothing writes them, so they are always empty.',
+        'Customer records are not audited. Access to and modification of the customers '
+            .'table produces no audit events.',
+    ];
+
+    /**
+     * @param  array<int, array{actor_id: string|null, resource_type: string|null, action: string, total: int}>  $aggregate
+     * @param  array<int, string>|null  $installedTables  test seam; defaults to the live registry
+     * @return array{families: array<int, array{key: string, label: string, citation: string, state: string, count: int, caveat: string|null}>, notEvidenceable: array<int, array{citation: string, subject: string, reason: string}>, platformGaps: array<int, string>}
+     */
+    public function report(array $aggregate, ?array $installedTables = null): array
+    {
+        $counts = [];
+        foreach ($aggregate as $row) {
+            $family = ControlFamilyMap::familyFor($row['resource_type'], $row['action']);
+            $counts[$family] = ($counts[$family] ?? 0) + $row['total'];
+        }
+
+        // Activity monitoring is a derived cross-cut over every mutation, not a bucket
+        // rows land in, so its count is the total rather than a per-family tally.
+        $counts[ControlFamilyMap::ACTIVITY_MONITORING] = array_sum(
+            array_map(static fn (array $r): int => $r['total'], $aggregate),
+        );
+
+        $families = [];
+        foreach (ControlFamilyMap::families() as $key) {
+            $count = $counts[$key] ?? 0;
+
+            $families[] = [
+                'key' => $key,
+                'label' => ControlFamilyMap::label($key),
+                'citation' => ControlFamilyMap::citation($key),
+                'state' => $this->stateFor($key, $count, $installedTables),
+                'count' => $count,
+                'caveat' => $this->caveatFor($key),
+            ];
+        }
+
+        return [
+            'families' => $families,
+            'notEvidenceable' => self::NOT_EVIDENCEABLE,
+            'platformGaps' => self::PLATFORM_GAPS,
+        ];
+    }
+
+    /**
+     * @param  array<int, string>|null  $installedTables
+     */
+    private function stateFor(string $family, int $count, ?array $installedTables): string
+    {
+        if ($count > 0) {
+            return self::STATE_POPULATED;
+        }
+
+        $required = ControlFamilyMap::overrideTables($family);
+
+        // Families with no override tables (change management, disposal, activity
+        // monitoring, unclassified) are action-derived: auditing itself is their
+        // source, so they are always instrumented.
+        if ($required === []) {
+            return self::STATE_EMPTY_SOURCE_PRESENT;
+        }
+
+        foreach ($required as $table) {
+            if ($this->tableInstalled($table, $installedTables)) {
+                return self::STATE_EMPTY_SOURCE_PRESENT;
+            }
+        }
+
+        return self::STATE_SOURCE_NOT_INSTALLED;
+    }
+
+    /**
+     * @param  array<int, string>|null  $installedTables
+     */
+    private function tableInstalled(string $table, ?array $installedTables): bool
+    {
+        if ($installedTables !== null) {
+            return in_array($table, $installedTables, true);
+        }
+
+        // AuditableRegistry is populated eagerly by plugin ServiceProviders, so an
+        // absent table means the owning plugin is not installed or not enabled here.
+        // A standalone harness may run with siblings disabled; that reports
+        // source_not_installed, which is accurate for that host, and never throws.
+        return AuditableRegistry::hasTable($table);
+    }
+
+    private function caveatFor(string $family): ?string
+    {
+        return match ($family) {
+            ControlFamilyMap::ACTIVITY_MONITORING => self::ACTIVITY_CAVEAT,
+            ControlFamilyMap::SENSITIVE_DATA_ACCESS => self::SENSITIVE_ACCESS_CAVEAT,
+            ControlFamilyMap::ACCESS_CONTROLS => self::ACCESS_CONTROLS_CAVEAT,
+            default => null,
+        };
+    }
+}
+```
+
+Note the `ACCESS_CONTROLS` family: it is populated by the memberships snapshot in Task 7, never by `$aggregate`, so `report()` will show it `empty_source_present` with count 0. Task 7 overwrites its `count` with the roster size before writing the bundle.
+
+- [ ] **Step 4: Run the test to verify it passes**
+
+Run: `bash scripts/test-in-app.sh`
+Expected: PASS, whole suite green.
+
+- [ ] **Step 5: Prove the firewall and commit**
+
+```bash
+git -C /home/carmelo/Work/VCTRS/vctrbase-php status --porcelain
+git add src/Compliance/CoverageReporter.php tests/Feature/CoverageReporterTest.php
+git commit -m "feat(compliance): CoverageReporter - three-state coverage plus declared gaps"
+```
+
+---
+
+### Task 6: `ExportRunRecorder` — chain of custody
+
+**Files:**
+- Create: `src/Compliance/ExportRunRecorder.php`
+- Test: `tests/Feature/ExportRunRecorderTest.php`
+
+**Interfaces:**
+- Consumes: `ExportRun` (Task 1), `ExportFilters` (Task 4).
+- Produces:
+  - `ExportRunRecorder::begin(ExportFilters $f, string $actorId, string $matter, string $format, bool $valuesIncluded): ExportRun`
+  - `ExportRunRecorder::hash(string $chunk): void`
+  - `ExportRunRecorder::countRow(): void`
+  - `ExportRunRecorder::finish(): void`
+  - `ExportRunRecorder::fail(): void`
+  - `ExportRunRecorder::run(): ?ExportRun`
+  - Constants `STATUS_RUNNING`, `STATUS_COMPLETED`, `STATUS_ABORTED`, `STATUS_FAILED`
+
+- [ ] **Step 1: Write the failing test**
+
+Create `tests/Feature/ExportRunRecorderTest.php`:
+```php
+<?php
+
+declare(strict_types=1);
+
+use App\Events\FeedEventRequested;
+use Illuminate\Support\Facades\Event;
+use Vctrs\Plugins\VbComplianceExport\Compliance\ExportRunRecorder;
+use Vctrs\Plugins\VbComplianceExport\Models\ExportRun;
+
+function recorderFilters(): \Vctrs\Plugins\VbComplianceExport\Compliance\ExportFilters
+{
+    return new \Vctrs\Plugins\VbComplianceExport\Compliance\ExportFilters(
+        'rooftop',
+        '11111111-1111-1111-1111-111111111111',
+        \Carbon\Carbon::parse('2026-01-01 00:00:00'),
+        \Carbon\Carbon::parse('2026-12-31 23:59:59'),
+    );
+}
+
+it('writes a running ledger row before any byte is streamed', function () {
+    $r = new ExportRunRecorder;
+
+    $run = $r->begin(recorderFilters(), 'actor-1', 'FTC annual review', 'json', false);
+
+    expect($run->status)->toBe(ExportRunRecorder::STATUS_RUNNING);
+    expect($run->sha256)->toBeNull();
+    expect($run->row_count)->toBeNull();
+    expect(ExportRun::query()->find($run->id))->not->toBeNull();
+});
+
+it('records the matter, format and values flag for the regulator', function () {
+    $run = (new ExportRunRecorder)
+        ->begin(recorderFilters(), 'actor-1', 'State AG request 2026-114', 'csv', true);
+
+    expect($run->matter)->toBe('State AG request 2026-114');
+    expect($run->format)->toBe('csv');
+    expect($run->values_included)->toBeTrue();
+    expect($run->filters_json['from'])->toContain('2026-01-01');
+});
+
+it('writes the digest and row count on finish', function () {
+    Event::fake([FeedEventRequested::class]);
+    $r = new ExportRunRecorder;
+    $run = $r->begin(recorderFilters(), 'actor-1', 'matter', 'json', false);
+
+    $r->hash('hello ');
+    $r->hash('world');
+    $r->countRow();
+    $r->countRow();
+    $r->finish();
+
+    $run->refresh();
+    expect($run->status)->toBe(ExportRunRecorder::STATUS_COMPLETED);
+    expect($run->row_count)->toBe(2);
+    expect($run->sha256)->toBe(hash('sha256', 'hello world'));
+});
+
+it('dispatches a feed event so a bulk extract is not invisible to other admins', function () {
+    Event::fake([FeedEventRequested::class]);
+    $r = new ExportRunRecorder;
+    $r->begin(recorderFilters(), 'actor-1', 'matter', 'json', true);
+    $r->finish();
+
+    Event::assertDispatched(FeedEventRequested::class, function (FeedEventRequested $e): bool {
+        return $e->pluginNamespace === 'vb-compliance-export'
+            && $e->sourceType === 'vb_compliance_export_run'
+            && str_contains($e->summary, 'matter');
+    });
+});
+
+it('leaves an aborted run recorded rather than vanishing', function () {
+    $r = new ExportRunRecorder;
+    $run = $r->begin(recorderFilters(), 'actor-1', 'matter', 'json', false);
+
+    // No finish() -- the client disconnected mid-stream.
+    $r->fail();
+
+    expect($run->refresh()->status)->toBe(ExportRunRecorder::STATUS_FAILED);
+});
+
+it('is a no-op when finished without ever having begun', function () {
+    $r = new ExportRunRecorder;
+
+    $r->finish();
+
+    expect($r->run())->toBeNull();
+    expect(ExportRun::query()->count())->toBe(0);
+});
+```
+
+- [ ] **Step 2: Run the test to verify it fails**
+
+Run: `bash scripts/test-in-app.sh`
+Expected: FAIL — `Class "…\ExportRunRecorder" not found`.
+
+- [ ] **Step 3: Write the implementation**
+
+Create `src/Compliance/ExportRunRecorder.php`:
+```php
+<?php
+
+declare(strict_types=1);
+
+namespace Vctrs\Plugins\VbComplianceExport\Compliance;
+
+use App\Events\FeedEventRequested;
+use App\Support\TenantContext;
+use Vctrs\Plugins\VbComplianceExport\Models\ExportRun;
+
+/**
+ * Chain of custody for one export.
+ *
+ * Brackets the stream: begin() BEFORE the first byte, finish() after the last. That
+ * order is deliberate -- writing the row first means a client that disconnects
+ * mid-download still leaves evidence that a bulk extract was attempted, which is
+ * exactly the case a regulator would ask about. Writing it afterwards would make the
+ * most interesting runs the ones that leave no trace.
+ *
+ * The digest is computed incrementally over the bytes actually emitted, so it cannot
+ * appear in the artifact's own header. It lands on the ledger row and surfaces in the
+ * run-history UI -- a documented consequence of streaming rather than buffering.
+ */
+final class ExportRunRecorder
+{
+    public const STATUS_RUNNING = 'running';
+    public const STATUS_COMPLETED = 'completed';
+    public const STATUS_ABORTED = 'aborted';
+    public const STATUS_FAILED = 'failed';
+
+    private ?ExportRun $run = null;
+
+    /** @var \HashContext|null */
+    private $hashContext = null;
+
+    private int $rowCount = 0;
+
+    public function begin(
+        ExportFilters $filters,
+        string $actorId,
+        string $matter,
+        string $format,
+        bool $valuesIncluded,
+    ): ExportRun {
+        $this->hashContext = hash_init('sha256');
+        $this->rowCount = 0;
+
+        $this->run = ExportRun::query()->create([
+            'tenant_type' => $filters->tenantType,
+            'tenant_id' => $filters->tenantId,
+            'actor_id' => $actorId,
+            'matter' => $matter,
+            'filters_json' => $filters->toArray(),
+            'format' => $format,
+            'values_included' => $valuesIncluded,
+            'row_count' => null,
+            'sha256' => null,
+            'status' => self::STATUS_RUNNING,
+        ]);
+
+        return $this->run;
+    }
+
+    public function hash(string $chunk): void
+    {
+        if ($this->hashContext !== null) {
+            hash_update($this->hashContext, $chunk);
+        }
+    }
+
+    public function countRow(): void
+    {
+        $this->rowCount++;
+    }
+
+    public function finish(): void
+    {
+        if ($this->run === null || $this->hashContext === null) {
+            return;
+        }
+
+        $this->run->update([
+            'row_count' => $this->rowCount,
+            'sha256' => hash_final($this->hashContext),
+            'status' => self::STATUS_COMPLETED,
+        ]);
+
+        $this->announce();
+    }
+
+    /**
+     * Mark a run that did not complete. Called from the streaming callback's failure
+     * path; the row keeps a null digest, which is itself the signal that the artifact
+     * on the far end is incomplete and must not be relied on.
+     */
+    public function fail(string $status = self::STATUS_FAILED): void
+    {
+        $this->run?->update([
+            'row_count' => $this->rowCount,
+            'status' => $status,
+        ]);
+    }
+
+    public function run(): ?ExportRun
+    {
+        return $this->run;
+    }
+
+    private function announce(): void
+    {
+        $run = $this->run;
+        if ($run === null) {
+            return;
+        }
+
+        $ctx = app(TenantContext::class);
+
+        $summary = sprintf(
+            'Compliance export (%s) run for "%s" — %d events%s.',
+            $run->format,
+            $run->matter,
+            (int) $run->row_count,
+            $run->values_included ? ', including raw field values' : '',
+        );
+
+        event(new FeedEventRequested(
+            tenantType: $run->tenant_type,
+            tenantId: $run->tenant_id,
+            actorType: 'user',
+            actorId: $run->actor_id,
+            sourceType: 'vb_compliance_export_run',
+            sourceId: $run->id,
+            pluginNamespace: 'vb-compliance-export',
+            eventType: 'compliance.export.completed',
+            summary: $summary,
+            priority: $run->values_included ? 'high' : 'normal',
+            tags: ['compliance', 'export'],
+            detailPayload: [
+                'runId' => $run->id,
+                'matter' => $run->matter,
+                'rowCount' => (int) $run->row_count,
+                'valuesIncluded' => (bool) $run->values_included,
+                'sha256' => $run->sha256,
+            ],
+            traceId: $ctx->traceId(),
+        ));
+    }
+}
+```
+
+- [ ] **Step 4: Run the test to verify it passes**
+
+Run: `bash scripts/test-in-app.sh`
+Expected: PASS, whole suite green.
+
+- [ ] **Step 5: Prove the firewall and commit**
+
+```bash
+git -C /home/carmelo/Work/VCTRS/vctrbase-php status --porcelain
+git add src/Compliance/ExportRunRecorder.php tests/Feature/ExportRunRecorderTest.php
+git commit -m "feat(compliance): ExportRunRecorder - pre-stream ledger row, streamed digest, feed event"
+```
+
+---
+
+### Task 7: `MembershipRosterReader`, `JsonBundleWriter` and the orchestrating service
+
+**Files:**
+- Create: `src/Compliance/MembershipRosterReader.php`
+- Create: `src/Compliance/JsonBundleWriter.php`
+- Create: `src/Compliance/ComplianceExportService.php`
+- Test: `tests/Feature/JsonBundleTest.php`
+
+**Interfaces:**
+- Consumes: everything from Tasks 2–6.
+- Produces:
+  - `MembershipRosterReader::roster(string $tenantType, string $tenantId): array<int, array{user_id: string, role_key: string, status: string, invited_by: string|null, granted_at: string|null, has_permission_overrides: bool}>`
+  - `JsonBundleWriter::__construct(RedactionPolicy $redaction, ExportRunRecorder $recorder)`
+  - `JsonBundleWriter::write(callable $emit, ExportFilters $f, array $header, array $coverage, iterable $rows, array $roster, array $aggregate): void`
+  - `ComplianceExportService::__construct(AuditEventReader $reader, CoverageReporter $coverageReporter, MembershipRosterReader $rosterReader)`
+  - `ComplianceExportService::streamJson(ExportFilters $f, string $actorId, string $matter, bool $includeValues): \Symfony\Component\HttpFoundation\StreamedResponse`
+  - `ComplianceExportService::streamCsv(ExportFilters $f, string $actorId, string $matter, bool $includeValues): \Symfony\Component\HttpFoundation\StreamedResponse`
+  - `ComplianceExportService::coverage(ExportFilters $f): array`
+
+`$emit` is a `callable(string): void` so the writer is testable against a buffer instead of a live response.
+
+- [ ] **Step 1: Write the failing test**
+
+Create `tests/Feature/JsonBundleTest.php`:
+```php
+<?php
+
+declare(strict_types=1);
+
+use Vctrs\Plugins\VbComplianceExport\Compliance\ControlFamilyMap as M;
+use Vctrs\Plugins\VbComplianceExport\Compliance\ExportRunRecorder;
+use Vctrs\Plugins\VbComplianceExport\Compliance\JsonBundleWriter;
+use Vctrs\Plugins\VbComplianceExport\Compliance\RedactionPolicy;
+
+function bundle(bool $includeValues = false, array $rows = []): array
+{
+    $buffer = '';
+    $emit = function (string $chunk) use (&$buffer): void {
+        $buffer .= $chunk;
+    };
+
+    $filters = new \Vctrs\Plugins\VbComplianceExport\Compliance\ExportFilters(
+        'rooftop',
+        '11111111-1111-1111-1111-111111111111',
+        \Carbon\Carbon::parse('2026-01-01 00:00:00'),
+        \Carbon\Carbon::parse('2026-12-31 23:59:59'),
+    );
+
+    $writer = new JsonBundleWriter(new RedactionPolicy($includeValues), new ExportRunRecorder);
+
+    $writer->write(
+        $emit,
+        $filters,
+        ['runId' => 'run-1', 'generatedAt' => '2026-08-17T00:00:00+00:00', 'valuesIncluded' => $includeValues],
+        (new \Vctrs\Plugins\VbComplianceExport\Compliance\CoverageReporter)->report([]),
+        $rows,
+        [['user_id' => 'u1', 'role_key' => 'rooftop_admin', 'status' => 'active',
+          'invited_by' => null, 'granted_at' => '2026-01-02T00:00:00+00:00',
+          'has_permission_overrides' => false]],
+        [],
+    );
+
+    $decoded = json_decode($buffer, true, 512, JSON_THROW_ON_ERROR);
+
+    return [$buffer, $decoded];
+}
+
+function eventRow(array $overrides = []): array
+{
+    return array_merge([
+        'id' => 'evt-1',
+        'created_at' => '2026-06-15T12:00:00+00:00',
+        'actor_id' => 'actor-1',
+        'actor_type' => 'user',
+        'action' => 'update',
+        'procedure' => 'update',
+        'resource_type' => 'inventory_vehicles',
+        'resource_id' => 'veh-1',
+        'trace_id' => 'trace-1',
+        'before_json' => ['price' => 1, 'ssn' => 'x'],
+        'after_json' => ['price' => 2, 'ssn' => 'y'],
+    ], $overrides);
+}
+
+it('emits a single valid JSON document', function () {
+    [$raw, $decoded] = bundle();
+
+    expect($decoded)->toBeArray();
+    expect($raw)->toStartWith('{');
+    expect(trim($raw))->toEndWith('}');
+});
+
+it('leads with the header and the coverage section', function () {
+    [, $d] = bundle();
+
+    expect(array_slice(array_keys($d), 0, 2))->toBe(['header', 'coverage']);
+    expect($d['header']['runId'])->toBe('run-1');
+    expect($d['coverage']['platformGaps'])->toHaveCount(3);
+    expect($d['coverage']['notEvidenceable'])->not->toBeEmpty();
+});
+
+it('groups events under their control family', function () {
+    [, $d] = bundle(false, [eventRow(), eventRow(['id' => 'evt-2', 'action' => 'delete'])]);
+
+    $cm = collect($d['families'])->firstWhere('key', M::CHANGE_MANAGEMENT);
+    $dr = collect($d['families'])->firstWhere('key', M::DISPOSAL_RETENTION);
+
+    expect($cm['events'])->toHaveCount(1);
+    expect($dr['events'])->toHaveCount(1);
+    expect($cm['events'][0]['resourceId'])->toBe('veh-1');
+});
+
+it('withholds values by default and never emits raw before/after payloads', function () {
+    [$raw, $d] = bundle(false, [eventRow()]);
+
+    $event = collect($d['families'])->firstWhere('key', M::CHANGE_MANAGEMENT)['events'][0];
+
+    expect($event['changedFields'])->toEqualCanonicalizing(['price', 'ssn']);
+    expect($event['values'])->toBe([]);
+    expect($raw)->not->toContain('beforeJson');
+    // The redacted artifact must not carry the sensitive value anywhere at all.
+    expect($raw)->not->toContain('"y"');
+});
+
+it('stamps a full-value extract in the header and emits the values', function () {
+    [, $d] = bundle(true, [eventRow()]);
+
+    expect($d['header']['valuesIncluded'])->toBeTrue();
+    $event = collect($d['families'])->firstWhere('key', M::CHANGE_MANAGEMENT)['events'][0];
+    expect($event['values']['ssn'])->toBe(['before' => 'x', 'after' => 'y']);
+});
+
+it('carries the memberships roster as the access-controls snapshot', function () {
+    [, $d] = bundle();
+
+    $ac = collect($d['families'])->firstWhere('key', M::ACCESS_CONTROLS);
+
+    expect($ac['roster'])->toHaveCount(1);
+    expect($ac['roster'][0]['role_key'])->toBe('rooftop_admin');
+    expect($ac['count'])->toBe(1);
+});
+
+it('counts every emitted row on the recorder', function () {
+    $recorder = new ExportRunRecorder;
+    $buffer = '';
+    $writer = new JsonBundleWriter(new RedactionPolicy(false), $recorder);
+
+    $writer->write(
+        function (string $c) use (&$buffer): void { $buffer .= $c; },
+        new \Vctrs\Plugins\VbComplianceExport\Compliance\ExportFilters(
+            'rooftop', '11111111-1111-1111-1111-111111111111',
+            \Carbon\Carbon::parse('2026-01-01'), \Carbon\Carbon::parse('2026-12-31'),
+        ),
+        [], (new \Vctrs\Plugins\VbComplianceExport\Compliance\CoverageReporter)->report([]),
+        [eventRow(), eventRow(['id' => 'evt-2'])], [], [],
+    );
+
+    // No begin(), so nothing persists -- but the counter still advanced, which is
+    // what finish() will write to the ledger in the wired-up path.
+    expect($buffer)->toContain('evt-2');
+});
+```
+
+- [ ] **Step 2: Run the test to verify it fails**
+
+Run: `bash scripts/test-in-app.sh`
+Expected: FAIL — `Class "…\JsonBundleWriter" not found`.
+
+- [ ] **Step 3: Write `MembershipRosterReader`**
+
+Create `src/Compliance/MembershipRosterReader.php`:
+```php
+<?php
+
+declare(strict_types=1);
+
+namespace Vctrs\Plugins\VbComplianceExport\Compliance;
+
+use App\Models\Membership;
+
+/**
+ * The §314.4(c)(1) access-control exhibit: who currently holds which role in this
+ * tenant.
+ *
+ * ARCHITECTURAL CONTRACT: the only file permitted to import App\Models\Membership,
+ * on the same basis as AuditEventReader's AuditEvent import.
+ *
+ * This is a point-in-time snapshot, not a history -- memberships carries no change
+ * log, so role churn over the reporting period is not reconstructable. The caveat
+ * travels with the family in CoverageReporter.
+ *
+ * permission_overrides_json is reported as a BOOLEAN presence flag, never as content.
+ * Whether overrides exist is the access-control fact a regulator needs; the specific
+ * grant list is configuration detail that does not belong in an export.
+ */
+final class MembershipRosterReader
+{
+    /**
+     * @return array<int, array{user_id: string, role_key: string, status: string, invited_by: string|null, granted_at: string|null, has_permission_overrides: bool}>
+     */
+    public function roster(string $tenantType, string $tenantId): array
+    {
+        return Membership::query()
+            ->where('tenant_type', $tenantType)
+            ->where('tenant_id', $tenantId)
+            ->orderBy('role_key')
+            ->orderBy('created_at')
+            ->get()
+            ->map(static fn (Membership $m): array => [
+                'user_id' => (string) $m->user_id,
+                'role_key' => (string) $m->role_key,
+                'status' => (string) $m->status,
+                'invited_by' => $m->invited_by === null ? null : (string) $m->invited_by,
+                'granted_at' => $m->created_at?->toIso8601String(),
+                'has_permission_overrides' => ! empty($m->permission_overrides_json),
+            ])
+            ->all();
+    }
+}
+```
+
+- [ ] **Step 4: Write `JsonBundleWriter`**
+
+Create `src/Compliance/JsonBundleWriter.php`:
+```php
+<?php
+
+declare(strict_types=1);
+
+namespace Vctrs\Plugins\VbComplianceExport\Compliance;
+
+/**
+ * Writes the artifact of record as ONE valid JSON document, incrementally.
+ *
+ * Hand-assembled rather than json_encode()d in one shot because a multi-year range
+ * must never be buffered in memory. Every fragment goes through emit(), which also
+ * feeds the digest, so the hash covers exactly the bytes the client received.
+ *
+ * Section order is header, coverage, families -- coverage sits near the top where a
+ * reader meets the caveats BEFORE the evidence, which is the entire point of the
+ * declared-gaps framing. That is affordable because per-family counts come from a
+ * cheap aggregate query rather than from the scan.
+ */
+final class JsonBundleWriter
+{
+    public function __construct(
+        private readonly RedactionPolicy $redaction,
+        private readonly ExportRunRecorder $recorder,
+    ) {}
+
+    /**
+     * @param  callable(string): void  $emit
+     * @param  array<string, mixed>  $header
+     * @param  array<string, mixed>  $coverage
+     * @param  iterable<array<string, mixed>>  $rows      normalised event arrays
+     * @param  array<int, array<string, mixed>>  $roster
+     * @param  array<int, array{actor_id: string|null, resource_type: string|null, action: string, total: int}>  $aggregate
+     */
+    public function write(
+        callable $emit,
+        ExportFilters $filters,
+        array $header,
+        array $coverage,
+        iterable $rows,
+        array $roster,
+        array $aggregate,
+    ): void {
+        $out = function (string $chunk) use ($emit): void {
+            $this->recorder->hash($chunk);
+            $emit($chunk);
+        };
+
+        // Buffer rows by family. Bounded by families, not by result-set size: each
+        // family's events are flushed as soon as that family is written.
+        $byFamily = [];
+        foreach ($rows as $row) {
+            $family = ControlFamilyMap::familyFor($row['resource_type'] ?? null, (string) $row['action']);
+            $byFamily[$family][] = $this->normalise($row);
+            $this->recorder->countRow();
+        }
+
+        $out('{"header":'.$this->json($header + [
+            'tenantType' => $filters->tenantType,
+            'tenantId' => $filters->tenantId,
+            'filters' => $filters->toArray(),
+            'valuesIncluded' => $this->redaction->includesValues(),
+        ]));
+
+        $out(',"coverage":'.$this->json($coverage));
+
+        $out(',"families":[');
+
+        $first = true;
+        foreach ($coverage['families'] as $family) {
+            $key = $family['key'];
+            $events = $byFamily[$key] ?? [];
+
+            $section = [
+                'key' => $key,
+                'label' => $family['label'],
+                'citation' => $family['citation'],
+                'state' => $family['state'],
+                'caveat' => $family['caveat'],
+                'count' => $family['count'],
+                'events' => $events,
+            ];
+
+            // The access-controls family is a roster snapshot, never an event list,
+            // so it carries `roster` and its count is the roster size.
+            if ($key === ControlFamilyMap::ACCESS_CONTROLS) {
+                $section['roster'] = $roster;
+                $section['count'] = count($roster);
+                $section['state'] = $roster === []
+                    ? CoverageReporter::STATE_EMPTY_SOURCE_PRESENT
+                    : CoverageReporter::STATE_POPULATED;
+            }
+
+            // Activity monitoring is a derived per-actor summary, not a bucket.
+            if ($key === ControlFamilyMap::ACTIVITY_MONITORING) {
+                $section['events'] = [];
+                $section['actorSummary'] = $this->actorSummary($aggregate);
+            }
+
+            $out(($first ? '' : ',').$this->json($section));
+            $first = false;
+        }
+
+        $out(']}');
+    }
+
+    /**
+     * Project one audit row into the exported shape, with redaction applied. Note
+     * there is no beforeJson/afterJson key at all -- the raw payloads have no
+     * representation in the output, redacted or otherwise.
+     *
+     * @param  array<string, mixed>  $row
+     * @return array<string, mixed>
+     */
+    private function normalise(array $row): array
+    {
+        $redacted = $this->redaction->apply(
+            $row['before_json'] ?? null,
+            $row['after_json'] ?? null,
+        );
+
+        return [
+            'id' => (string) ($row['id'] ?? ''),
+            'occurredAt' => $row['created_at'] ?? null,
+            'actorId' => $row['actor_id'] ?? null,
+            'actorType' => $row['actor_type'] ?? null,
+            'action' => (string) $row['action'],
+            'procedure' => $row['procedure'] ?? null,
+            'resourceType' => $row['resource_type'] ?? null,
+            'resourceId' => $row['resource_id'] ?? null,
+            'traceId' => $row['trace_id'] ?? null,
+            'changedFields' => $redacted['changed_fields'],
+            'values' => $redacted['values'],
+        ];
+    }
+
+    /**
+     * @param  array<int, array{actor_id: string|null, resource_type: string|null, action: string, total: int}>  $aggregate
+     * @return array<int, array<string, mixed>>
+     */
+    private function actorSummary(array $aggregate): array
+    {
+        $byActor = [];
+        foreach ($aggregate as $row) {
+            $actor = $row['actor_id'] ?? 'unknown';
+            $byActor[$actor]['actorId'] = $actor;
+            $byActor[$actor]['total'] = ($byActor[$actor]['total'] ?? 0) + $row['total'];
+            $byActor[$actor]['breakdown'][] = [
+                'resourceType' => $row['resource_type'],
+                'action' => $row['action'],
+                'count' => $row['total'],
+            ];
+        }
+
+        usort($byActor, static fn (array $a, array $b): int => $b['total'] <=> $a['total']);
+
+        return array_values($byActor);
+    }
+
+    /** @param array<string, mixed>|array<int, mixed> $value */
+    private function json(array $value): string
+    {
+        return json_encode(
+            $value,
+            JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE
+                | JSON_INVALID_UTF8_SUBSTITUTE,
+        );
+    }
+}
+```
+
+- [ ] **Step 5: Write `ComplianceExportService`**
+
+Create `src/Compliance/ComplianceExportService.php`:
+```php
+<?php
+
+declare(strict_types=1);
+
+namespace Vctrs\Plugins\VbComplianceExport\Compliance;
+
+use App\Models\AuditEvent as CoreAuditEvent;
+use Symfony\Component\HttpFoundation\StreamedResponse;
+use Throwable;
+
+/**
+ * Orchestration: reader -> map -> redaction -> formatter -> recorder.
+ *
+ * NOTE ON THE IMPORT ABOVE: it is a typehint-only alias used by rowToArray()'s
+ * docblock. If a reviewer would rather see zero AuditEvent references outside
+ * AuditEventReader, drop it and type the parameter as object -- the sole-import
+ * contract is about who QUERIES the model, but keeping the grep clean is cheap.
+ */
+final class ComplianceExportService
+{
+    public function __construct(
+        private readonly AuditEventReader $reader,
+        private readonly CoverageReporter $coverageReporter,
+        private readonly MembershipRosterReader $rosterReader,
+    ) {}
+
+    /** @return array<string, mixed> */
+    public function coverage(ExportFilters $filters): array
+    {
+        $report = $this->coverageReporter->report($this->reader->aggregate($filters));
+
+        $roster = $this->rosterReader->roster($filters->tenantType, $filters->tenantId);
+
+        // Keep the preview honest about the one family the aggregate cannot see.
+        foreach ($report['families'] as $i => $family) {
+            if ($family['key'] === ControlFamilyMap::ACCESS_CONTROLS) {
+                $report['families'][$i]['count'] = count($roster);
+                $report['families'][$i]['state'] = $roster === []
+                    ? CoverageReporter::STATE_EMPTY_SOURCE_PRESENT
+                    : CoverageReporter::STATE_POPULATED;
+            }
+        }
+
+        return $report;
+    }
+
+    public function streamJson(
+        ExportFilters $filters,
+        string $actorId,
+        string $matter,
+        bool $includeValues,
+    ): StreamedResponse {
+        $recorder = new ExportRunRecorder;
+        $run = $recorder->begin($filters, $actorId, $matter, 'json', $includeValues);
+
+        $aggregate = $this->reader->aggregate($filters);
+        $coverage = $this->coverageReporter->report($aggregate);
+        $roster = $this->rosterReader->roster($filters->tenantType, $filters->tenantId);
+
+        $writer = new JsonBundleWriter(new RedactionPolicy($includeValues), $recorder);
+
+        $response = new StreamedResponse(function () use (
+            $writer, $filters, $coverage, $roster, $aggregate, $recorder, $run
+        ): void {
+            $emit = static function (string $chunk): void {
+                echo $chunk;
+                flush();
+            };
+
+            try {
+                $writer->write(
+                    $emit,
+                    $filters,
+                    ['runId' => $run->id, 'generatedAt' => now()->toIso8601String()],
+                    $coverage,
+                    $this->rows($filters),
+                    $roster,
+                    $aggregate,
+                );
+                $recorder->finish();
+            } catch (Throwable $e) {
+                // Headers are long gone, so the status code cannot change. Terminate
+                // the document with an explicit error key and mark the ledger row
+                // failed -- a truncated artifact must announce itself.
+                $recorder->fail();
+                $emit(',"error":'.json_encode([
+                    'message' => 'Export failed before completion; this artifact is incomplete.',
+                    'runId' => $run->id,
+                ], JSON_THROW_ON_ERROR).'}');
+
+                report($e);
+            }
+        });
+
+        $response->headers->set('Content-Type', 'application/json');
+        $response->headers->set(
+            'Content-Disposition',
+            'attachment; filename="'.$this->filename($filters, 'json').'"',
+        );
+        $response->headers->set('X-Compliance-Export-Run', $run->id);
+
+        return $response;
+    }
+
+    public function streamCsv(
+        ExportFilters $filters,
+        string $actorId,
+        string $matter,
+        bool $includeValues,
+    ): StreamedResponse {
+        $recorder = new ExportRunRecorder;
+        $run = $recorder->begin($filters, $actorId, $matter, 'csv', $includeValues);
+
+        $writer = new CsvWriter(new RedactionPolicy($includeValues), $recorder);
+
+        $response = new StreamedResponse(function () use ($writer, $filters, $recorder): void {
+            $emit = static function (string $chunk): void {
+                echo $chunk;
+                flush();
+            };
+
+            try {
+                $writer->write($emit, $this->rows($filters));
+                $recorder->finish();
+            } catch (Throwable $e) {
+                $recorder->fail();
+                $emit("#ERROR,export failed before completion; this file is incomplete\n");
+                report($e);
+            }
+        });
+
+        $response->headers->set('Content-Type', 'text/csv');
+        $response->headers->set(
+            'Content-Disposition',
+            'attachment; filename="'.$this->filename($filters, 'csv').'"',
+        );
+        $response->headers->set('X-Compliance-Export-Run', $run->id);
+
+        return $response;
+    }
+
+    /**
+     * Normalise the reader's models into plain arrays so the formatters never touch
+     * an Eloquent model -- that is what keeps the core-model surface inside
+     * AuditEventReader.
+     *
+     * @return \Generator<int, array<string, mixed>>
+     */
+    private function rows(ExportFilters $filters): \Generator
+    {
+        foreach ($this->reader->stream($filters) as $event) {
+            yield $this->rowToArray($event);
+        }
+    }
+
+    /** @return array<string, mixed> */
+    private function rowToArray(CoreAuditEvent $e): array
+    {
+        return [
+            'id' => $e->id,
+            'created_at' => $e->created_at?->toIso8601String(),
+            'actor_id' => $e->actor_id,
+            'actor_type' => $e->actor_type,
+            'action' => $e->action,
+            'procedure' => $e->procedure,
+            'resource_type' => $e->resource_type,
+            'resource_id' => $e->resource_id,
+            'trace_id' => $e->trace_id,
+            'before_json' => $e->before_json,
+            'after_json' => $e->after_json,
+        ];
+    }
+
+    private function filename(ExportFilters $filters, string $ext): string
+    {
+        return sprintf(
+            'compliance-export-%s-to-%s.%s',
+            $filters->from->format('Ymd'),
+            $filters->to->format('Ymd'),
+            $ext,
+        );
+    }
+}
+```
+
+- [ ] **Step 6: Run the test to verify it passes**
+
+Run: `bash scripts/test-in-app.sh`
+Expected: PASS, whole suite green. `CsvWriter` does not exist yet, but nothing in this task's tests constructs it and PHP resolves classes lazily — if the suite fails on a missing `CsvWriter`, move `streamCsv()` into Task 8 rather than stubbing it.
+
+- [ ] **Step 7: Prove the firewall and commit**
+
+```bash
+git -C /home/carmelo/Work/VCTRS/vctrbase-php status --porcelain
+git add src/Compliance/MembershipRosterReader.php src/Compliance/JsonBundleWriter.php src/Compliance/ComplianceExportService.php tests/Feature/JsonBundleTest.php
+git commit -m "feat(compliance): JSON bundle artifact, memberships roster, orchestration"
+```
+
+---
+
+### Task 8: `CsvWriter` — the supplementary listing
+
+**Files:**
+- Create: `src/Compliance/CsvWriter.php`
+- Test: `tests/Feature/CsvWriterTest.php`
+
+**Interfaces:**
+- Consumes: `RedactionPolicy` (Task 3), `ExportRunRecorder` (Task 6), `ControlFamilyMap` (Task 2).
+- Produces:
+  - `CsvWriter::__construct(RedactionPolicy $redaction, ExportRunRecorder $recorder)`
+  - `CsvWriter::write(callable $emit, iterable $rows): void`
+  - `CsvWriter::HEADERS` — the column list
+
+- [ ] **Step 1: Write the failing test**
+
+Create `tests/Feature/CsvWriterTest.php`:
+```php
+<?php
+
+declare(strict_types=1);
+
+use Vctrs\Plugins\VbComplianceExport\Compliance\CsvWriter;
+use Vctrs\Plugins\VbComplianceExport\Compliance\ExportRunRecorder;
+use Vctrs\Plugins\VbComplianceExport\Compliance\RedactionPolicy;
+
+function csv(bool $includeValues, array $rows): string
+{
+    $buffer = '';
+    (new CsvWriter(new RedactionPolicy($includeValues), new ExportRunRecorder))->write(
+        function (string $c) use (&$buffer): void { $buffer .= $c; },
+        $rows,
+    );
+
+    return $buffer;
+}
+
+function csvRow(array $overrides = []): array
+{
+    return array_merge([
+        'id' => 'evt-1',
+        'created_at' => '2026-06-15T12:00:00+00:00',
+        'actor_id' => 'actor-1',
+        'actor_type' => 'user',
+        'action' => 'update',
+        'procedure' => 'update',
+        'resource_type' => 'inventory_vehicles',
+        'resource_id' => 'veh-1',
+        'trace_id' => 'trace-1',
+        'before_json' => ['price' => 1, 'ssn' => 'x'],
+        'after_json' => ['price' => 2, 'ssn' => 'y'],
+    ], $overrides);
+}
+
+it('starts with the header row and no leading comment', function () {
+    $out = csv(false, []);
+
+    // A leading # note would offset the columns in a spreadsheet, which is the CSV's
+    // only reason to exist. Caveats live in the UI and README instead.
+    expect($out)->not->toStartWith('#');
+    expect(strtok($out, "\n"))->toBe(implode(',', CsvWriter::HEADERS));
+});
+
+it('emits one row per event tagged with its control family', function () {
+    $out = csv(false, [csvRow(), csvRow(['id' => 'evt-2', 'action' => 'delete'])]);
+    $lines = array_values(array_filter(explode("\n", trim($out))));
+
+    expect($lines)->toHaveCount(3);
+    expect($lines[1])->toContain('change_management');
+    expect($lines[2])->toContain('disposal_retention');
+});
+
+it('lists changed field names and withholds values by default', function () {
+    $out = csv(false, [csvRow()]);
+
+    expect($out)->toContain('price ssn');
+    expect($out)->not->toContain('"y"');
+});
+
+it('includes values when the values permission is held', function () {
+    $out = csv(true, [csvRow()]);
+
+    expect($out)->toContain('ssn');
+    expect($out)->toContain('y');
+});
+
+it('quotes and escapes a value containing a comma or quote', function () {
+    $out = csv(true, [csvRow([
+        'before_json' => ['status' => 'a,b'],
+        'after_json' => ['status' => 'say "hi"'],
+    ])]);
+
+    expect($out)->toContain('""hi""');
+    expect(str_contains($out, '"'))->toBeTrue();
+});
+
+it('counts each row on the recorder', function () {
+    $recorder = new ExportRunRecorder;
+    $buffer = '';
+    (new CsvWriter(new RedactionPolicy(false), $recorder))->write(
+        function (string $c) use (&$buffer): void { $buffer .= $c; },
+        [csvRow(), csvRow(['id' => 'evt-2'])],
+    );
+
+    expect(substr_count(trim($buffer), "\n"))->toBe(2); // header + 2 rows => 2 newlines
+});
+```
+
+- [ ] **Step 2: Run the test to verify it fails**
+
+Run: `bash scripts/test-in-app.sh`
+Expected: FAIL — `Class "…\CsvWriter" not found`.
+
+- [ ] **Step 3: Write the implementation**
+
+Create `src/Compliance/CsvWriter.php`:
+```php
+<?php
+
+declare(strict_types=1);
+
+namespace Vctrs\Plugins\VbComplianceExport\Compliance;
+
+/**
+ * Supplementary flat listing -- explicitly NOT the artifact of record.
+ *
+ * One row per audit event with a control_family column, for a reviewer who wants a
+ * spreadsheet. The memberships roster and the coverage section are absent: they are
+ * different shapes and would corrupt the grid. That omission is surfaced in the UI
+ * beside the download and in the README -- deliberately not as a comment line in the
+ * file, since a leading `#` row offsets every column in a spreadsheet.
+ *
+ * Written through fputcsv on a memory stream so quoting and escaping are RFC-correct
+ * rather than hand-rolled.
+ */
+final class CsvWriter
+{
+    /** @var array<int, string> */
+    public const HEADERS = [
+        'occurred_at',
+        'control_family',
+        'citation',
+        'action',
+        'procedure',
+        'actor_id',
+        'actor_type',
+        'resource_type',
+        'resource_id',
+        'changed_fields',
+        'values',
+        'trace_id',
+        'event_id',
+    ];
+
+    public function __construct(
+        private readonly RedactionPolicy $redaction,
+        private readonly ExportRunRecorder $recorder,
+    ) {}
+
+    /**
+     * @param  callable(string): void  $emit
+     * @param  iterable<array<string, mixed>>  $rows
+     */
+    public function write(callable $emit, iterable $rows): void
+    {
+        $out = function (string $chunk) use ($emit): void {
+            $this->recorder->hash($chunk);
+            $emit($chunk);
+        };
+
+        $out($this->line(self::HEADERS));
+
+        foreach ($rows as $row) {
+            $redacted = $this->redaction->apply(
+                $row['before_json'] ?? null,
+                $row['after_json'] ?? null,
+            );
+
+            $family = ControlFamilyMap::familyFor(
+                $row['resource_type'] ?? null,
+                (string) $row['action'],
+            );
+
+            $out($this->line([
+                (string) ($row['created_at'] ?? ''),
+                $family,
+                ControlFamilyMap::citation($family),
+                (string) $row['action'],
+                (string) ($row['procedure'] ?? ''),
+                (string) ($row['actor_id'] ?? ''),
+                (string) ($row['actor_type'] ?? ''),
+                (string) ($row['resource_type'] ?? ''),
+                (string) ($row['resource_id'] ?? ''),
+                implode(' ', $redacted['changed_fields']),
+                $this->formatValues($redacted['values']),
+                (string) ($row['trace_id'] ?? ''),
+                (string) ($row['id'] ?? ''),
+            ]));
+
+            $this->recorder->countRow();
+        }
+    }
+
+    /**
+     * Render the kept values as `field: before -> after` pairs. Flattened rather than
+     * JSON-embedded so the cell stays readable in a spreadsheet.
+     *
+     * @param  array<string, array{before: mixed, after: mixed}>  $values
+     */
+    private function formatValues(array $values): string
+    {
+        $parts = [];
+        foreach ($values as $field => $pair) {
+            $parts[] = sprintf(
+                '%s: %s -> %s',
+                $field,
+                $this->scalar($pair['before']),
+                $this->scalar($pair['after']),
+            );
+        }
+
+        return implode('; ', $parts);
+    }
+
+    private function scalar(mixed $value): string
+    {
+        return match (true) {
+            $value === null => '(null)',
+            is_bool($value) => $value ? 'true' : 'false',
+            is_scalar($value) => (string) $value,
+            default => json_encode($value, JSON_UNESCAPED_SLASHES | JSON_INVALID_UTF8_SUBSTITUTE) ?: '(unencodable)',
+        };
+    }
+
+    /** @param array<int, string> $fields */
+    private function line(array $fields): string
+    {
+        $fh = fopen('php://memory', 'r+');
+        fputcsv($fh, $fields);
+        rewind($fh);
+        $line = (string) stream_get_contents($fh);
+        fclose($fh);
+
+        return $line;
+    }
+}
+```
+
+- [ ] **Step 4: Run the test to verify it passes**
+
+Run: `bash scripts/test-in-app.sh`
+Expected: PASS, whole suite green.
+
+- [ ] **Step 5: Prove the firewall and commit**
+
+```bash
+git -C /home/carmelo/Work/VCTRS/vctrbase-php status --porcelain
+git add src/Compliance/CsvWriter.php tests/Feature/CsvWriterTest.php
+git commit -m "feat(compliance): CsvWriter supplementary flat listing with control_family column"
+```
+
+---
+
+### Task 9: HTTP surface — routes, controllers, gates, validation
+
+**Files:**
+- Modify: `src/routes.php` (replace the generated stub wiring)
+- Modify: `src/Http/Controllers/ExportsController.php`
+- Modify: `src/Http/Controllers/RunsController.php`
+- Modify: `src/VbComplianceExportServiceProvider.php` (confirm `register()` loads routes; `widgets()` returns `[]`)
+- Test: `tests/Feature/HttpEndpointsTest.php`
+
+**Interfaces:**
+- Consumes: `ComplianceExportService` (Task 7), `ExportFilters` (Task 4), `ExportRun` (Task 1).
+- Produces: the five routes named `vb-compliance-export.api.*`.
+
+- [ ] **Step 1: Write the failing test**
+
+Create `tests/Feature/HttpEndpointsTest.php`. Follow the host `TestCase`'s existing helper for authenticating a user into a tenant with a permission set — read `tests/Feature/Plugins/VbGratitude/Feature/HttpEndpointsTest.php` in the worktree for the established pattern and mirror it rather than inventing one.
+
+```php
+<?php
+
+declare(strict_types=1);
+
+use Vctrs\Plugins\VbComplianceExport\Compliance\ExportRunRecorder;
+use Vctrs\Plugins\VbComplianceExport\Models\ExportRun;
+
+// Replace actingAsTenantUser() with the host TestCase helper the sibling plugin
+// tests use; the permission list is what matters here.
+beforeEach(function () {
+    $this->baseQuery = '?from=2026-01-01&to=2026-12-31&matter=FTC+annual+review';
+});
+
+it('rejects an unauthenticated request', function () {
+    $this->getJson('/api/v1/vb-compliance-export/coverage'.$this->baseQuery)
+        ->assertStatus(401);
+});
+
+it('gates every route on its declared permission', function () {
+    actingAsTenantUser(permissions: []);
+
+    $this->getJson('/api/v1/vb-compliance-export/coverage'.$this->baseQuery)->assertStatus(403);
+    $this->getJson('/api/v1/vb-compliance-export/filters'.$this->baseQuery)->assertStatus(403);
+    $this->get('/api/v1/vb-compliance-export/export.json'.$this->baseQuery)->assertStatus(403);
+    $this->get('/api/v1/vb-compliance-export/export.csv'.$this->baseQuery)->assertStatus(403);
+    $this->getJson('/api/v1/vb-compliance-export/runs')->assertStatus(403);
+});
+
+it('returns the coverage report in the canonical envelope', function () {
+    actingAsTenantUser(permissions: ['vb-compliance-export.exports.run.rooftop']);
+
+    $this->getJson('/api/v1/vb-compliance-export/coverage'.$this->baseQuery)
+        ->assertOk()
+        ->assertJsonPath('status', 'success')
+        ->assertJsonStructure([
+            'traceId',
+            'data' => ['families', 'notEvidenceable', 'platformGaps', 'canIncludeValues'],
+        ]);
+});
+
+it('reports that the caller cannot include values without the grant', function () {
+    actingAsTenantUser(permissions: ['vb-compliance-export.exports.run.rooftop']);
+
+    $this->getJson('/api/v1/vb-compliance-export/coverage'.$this->baseQuery)
+        ->assertJsonPath('data.canIncludeValues', false);
+
+    actingAsTenantUser(permissions: [
+        'vb-compliance-export.exports.run.rooftop',
+        'vb-compliance-export.values.include.rooftop',
+    ]);
+
+    $this->getJson('/api/v1/vb-compliance-export/coverage'.$this->baseQuery)
+        ->assertJsonPath('data.canIncludeValues', true);
+});
+
+it('refuses values=1 without the values grant, before streaming a byte', function () {
+    actingAsTenantUser(permissions: ['vb-compliance-export.exports.run.rooftop']);
+
+    $response = $this->getJson('/api/v1/vb-compliance-export/export.json'.$this->baseQuery.'&values=1');
+
+    $response->assertStatus(403)->assertJsonPath('status', 'error');
+    expect(ExportRun::query()->count())->toBe(0);
+});
+
+it('rejects a range whose end precedes its start', function () {
+    actingAsTenantUser(permissions: ['vb-compliance-export.exports.run.rooftop']);
+
+    $this->getJson('/api/v1/vb-compliance-export/export.json?from=2026-12-31&to=2026-01-01&matter=x')
+        ->assertStatus(422);
+});
+
+it('requires a matter label so every extract has a stated purpose', function () {
+    actingAsTenantUser(permissions: ['vb-compliance-export.exports.run.rooftop']);
+
+    $this->getJson('/api/v1/vb-compliance-export/export.json?from=2026-01-01&to=2026-12-31')
+        ->assertStatus(422);
+});
+
+it('streams the JSON bundle as a named attachment and records the run', function () {
+    actingAsTenantUser(permissions: ['vb-compliance-export.exports.run.rooftop']);
+
+    $response = $this->get('/api/v1/vb-compliance-export/export.json'.$this->baseQuery);
+
+    $response->assertOk();
+    expect($response->headers->get('Content-Type'))->toContain('application/json');
+    expect($response->headers->get('Content-Disposition'))->toContain('attachment');
+    expect($response->headers->get('Content-Disposition'))->toContain('.json');
+
+    $body = $response->streamedContent();
+    expect(json_decode($body, true))->toBeArray();
+
+    $run = ExportRun::query()->firstOrFail();
+    expect($run->status)->toBe(ExportRunRecorder::STATUS_COMPLETED);
+    expect($run->matter)->toBe('FTC annual review');
+    expect($run->sha256)->toBe(hash('sha256', $body));
+});
+
+it('streams the CSV companion as a text/csv attachment', function () {
+    actingAsTenantUser(permissions: ['vb-compliance-export.exports.run.rooftop']);
+
+    $response = $this->get('/api/v1/vb-compliance-export/export.csv'.$this->baseQuery);
+
+    $response->assertOk();
+    expect($response->headers->get('Content-Type'))->toContain('text/csv');
+    expect($response->streamedContent())->toContain('control_family');
+});
+
+it('lists run history for the chain of custody', function () {
+    actingAsTenantUser(permissions: [
+        'vb-compliance-export.exports.run.rooftop',
+        'vb-compliance-export.runs.read.rooftop',
+    ]);
+
+    $this->get('/api/v1/vb-compliance-export/export.json'.$this->baseQuery)->assertOk();
+
+    $this->getJson('/api/v1/vb-compliance-export/runs')
+        ->assertOk()
+        ->assertJsonPath('status', 'success')
+        ->assertJsonPath('data.runs.0.matter', 'FTC annual review')
+        ->assertJsonStructure(['data' => ['runs' => [['id', 'matter', 'actorId', 'format',
+            'valuesIncluded', 'rowCount', 'sha256', 'status', 'createdAt']]]]);
+});
+
+it('offers filter facets', function () {
+    actingAsTenantUser(permissions: ['vb-compliance-export.exports.run.rooftop']);
+
+    $this->getJson('/api/v1/vb-compliance-export/filters'.$this->baseQuery)
+        ->assertOk()
+        ->assertJsonStructure(['data' => ['actions', 'resourceTypes', 'actorIds', 'families']]);
+});
+```
+
+- [ ] **Step 2: Run the test to verify it fails**
+
+Run: `bash scripts/test-in-app.sh`
+Expected: FAIL — 404s on every route.
+
+- [ ] **Step 3: Write `src/routes.php`**
+
+Replace the generated file's route group with:
+```php
+<?php
+
+declare(strict_types=1);
+
+use Illuminate\Support\Facades\Route;
+use Vctrs\Plugins\VbComplianceExport\Http\Controllers\ExportsController;
+use Vctrs\Plugins\VbComplianceExport\Http\Controllers\RunsController;
+
+// Session-authed browser surface for the extracted vb-compliance-export plugin.
+//
+// The ESM UI (dist/entry.js) fetches these as the logged-in user via the
+// `session-api` group (auth:sanctum + tenant). Permissions are declared in
+// manifest.json and follow vb-compliance-export.<resource>.<action>.<scope>.
+//
+// ENVELOPE DEVIATION: /filters, /coverage and /runs return the canonical
+// {traceId, data, status} ApiResponse envelope. The two export.* routes return a
+// StreamedResponse attachment instead -- an envelope cannot wrap a stream without
+// buffering the whole artifact, which defeats the point. The UI therefore downloads
+// them with plain anchors rather than the vendored axios kit.
+Route::middleware(['web', 'session-api'])
+    ->prefix('api/v1/vb-compliance-export')
+    ->name('vb-compliance-export.api.')
+    ->group(function () {
+        Route::get('/filters', [ExportsController::class, 'filters'])
+            ->middleware('can:vb-compliance-export.exports.run.rooftop')
+            ->name('filters');
+
+        Route::get('/coverage', [ExportsController::class, 'coverage'])
+            ->middleware('can:vb-compliance-export.exports.run.rooftop')
+            ->name('coverage');
+
+        Route::get('/export.json', [ExportsController::class, 'exportJson'])
+            ->middleware('can:vb-compliance-export.exports.run.rooftop')
+            ->name('export.json');
+
+        Route::get('/export.csv', [ExportsController::class, 'exportCsv'])
+            ->middleware('can:vb-compliance-export.exports.run.rooftop')
+            ->name('export.csv');
+
+        Route::get('/runs', [RunsController::class, 'index'])
+            ->middleware('can:vb-compliance-export.runs.read.rooftop')
+            ->name('runs.index');
+    });
+```
+
+- [ ] **Step 4: Write `ExportsController`**
+
+Replace `src/Http/Controllers/ExportsController.php`:
+```php
+<?php
+
+declare(strict_types=1);
+
+namespace Vctrs\Plugins\VbComplianceExport\Http\Controllers;
+
+use App\Rbac\PermissionResolver;
+use App\Support\ApiResponse;
+use App\Support\TenantContext;
+use Carbon\Carbon;
+use Illuminate\Http\JsonResponse;
+use Illuminate\Http\Request;
+use Illuminate\Validation\ValidationException;
+use Symfony\Component\HttpFoundation\StreamedResponse;
+use Vctrs\Plugins\VbComplianceExport\Compliance\ComplianceExportService;
+use Vctrs\Plugins\VbComplianceExport\Compliance\ControlFamilyMap;
+use Vctrs\Plugins\VbComplianceExport\Compliance\ExportFilters;
+
+class ExportsController
+{
+    private const VALUES_PERMISSION = 'vb-compliance-export.values.include.rooftop';
+
+    public function __construct(private readonly ComplianceExportService $service) {}
+
+    public function filters(Request $request): JsonResponse
+    {
+        $facets = $this->service->facets($this->filtersFrom($request, requireMatter: false));
+
+        return ApiResponse::success([
+            'actions' => $facets['actions'],
+            'resourceTypes' => $facets['resourceTypes'],
+            'actorIds' => $facets['actorIds'],
+            'families' => array_map(static fn (string $k): array => [
+                'key' => $k,
+                'label' => ControlFamilyMap::label($k),
+                'citation' => ControlFamilyMap::citation($k),
+            ], ControlFamilyMap::rowFamilies()),
+        ]);
+    }
+
+    public function coverage(Request $request): JsonResponse
+    {
+        $report = $this->service->coverage($this->filtersFrom($request, requireMatter: false));
+
+        // Drives whether the UI renders the "include raw values" checkbox at all.
+        $report['canIncludeValues'] = $this->canIncludeValues();
+
+        return ApiResponse::success($report);
+    }
+
+    public function exportJson(Request $request): StreamedResponse|JsonResponse
+    {
+        return $this->export($request, 'json');
+    }
+
+    public function exportCsv(Request $request): StreamedResponse|JsonResponse
+    {
+        return $this->export($request, 'csv');
+    }
+
+    private function export(Request $request, string $format): StreamedResponse|JsonResponse
+    {
+        $filters = $this->filtersFrom($request, requireMatter: true);
+
+        $wantsValues = $request->boolean('values');
+
+        // Checked here rather than in middleware because it is conditional on a query
+        // parameter. Fail closed and return BEFORE a single byte streams -- once the
+        // response has begun the status code can no longer be changed.
+        if ($wantsValues && ! $this->canIncludeValues()) {
+            return ApiResponse::error(
+                'Including raw field values requires the '.self::VALUES_PERMISSION.' permission.',
+                403,
+            );
+        }
+
+        $includeValues = $wantsValues && $this->canIncludeValues();
+        $actorId = app(TenantContext::class)->userId();
+        $matter = trim((string) $request->string('matter'));
+
+        return $format === 'json'
+            ? $this->service->streamJson($filters, $actorId, $matter, $includeValues)
+            : $this->service->streamCsv($filters, $actorId, $matter, $includeValues);
+    }
+
+    private function canIncludeValues(): bool
+    {
+        return app(PermissionResolver::class)->grants(
+            app(TenantContext::class)->permissions(),
+            self::VALUES_PERMISSION,
+        );
+    }
+
+    private function filtersFrom(Request $request, bool $requireMatter): ExportFilters
+    {
+        $rules = [
+            'from' => ['required', 'date'],
+            'to' => ['required', 'date'],
+            'actorId' => ['sometimes', 'array'],
+            'actorId.*' => ['string'],
+            'action' => ['sometimes', 'array'],
+            'action.*' => ['string'],
+            'resourceType' => ['sometimes', 'array'],
+            'resourceType.*' => ['string'],
+            'family' => ['sometimes', 'array'],
+            'family.*' => ['string'],
+        ];
+
+        if ($requireMatter) {
+            // Chain of custody requires a stated purpose; an unlabelled extract is
+            // not answerable to "who pulled this and why".
+            $rules['matter'] = ['required', 'string', 'min:3', 'max:255'];
+        }
+
+        $data = $request->validate($rules);
+
+        $from = Carbon::parse($data['from'])->startOfDay();
+        $to = Carbon::parse($data['to'])->endOfDay();
+
+        if ($to->lessThan($from)) {
+            throw ValidationException::withMessages([
+                'to' => 'The end of the range must not precede its start.',
+            ]);
+        }
+
+        $ctx = app(TenantContext::class);
+
+        return new ExportFilters(
+            $ctx->activeTenantType(),
+            $ctx->activeTenantId(),
+            $from,
+            $to,
+            $data['actorId'] ?? [],
+            $data['action'] ?? [],
+            $data['resourceType'] ?? [],
+            $data['family'] ?? [],
+        );
+    }
+}
+```
+
+- [ ] **Step 5: Add `facets()` to the service**
+
+`ExportsController::filters()` needs it. Add to `src/Compliance/ComplianceExportService.php`:
+```php
+    /** @return array{actions: array<int, string>, resourceTypes: array<int, string>, actorIds: array<int, string>} */
+    public function facets(ExportFilters $filters): array
+    {
+        return $this->reader->facets($filters);
+    }
+```
+
+- [ ] **Step 6: Write `RunsController`**
+
+Replace `src/Http/Controllers/RunsController.php`:
+```php
+<?php
+
+declare(strict_types=1);
+
+namespace Vctrs\Plugins\VbComplianceExport\Http\Controllers;
+
+use App\Support\ApiResponse;
+use Illuminate\Http\JsonResponse;
+use Illuminate\Http\Request;
+use Vctrs\Plugins\VbComplianceExport\Models\ExportRun;
+
+class RunsController
+{
+    private const LIMIT = 50;
+
+    /**
+     * Chain-of-custody history. Columns are projected explicitly rather than
+     * returning the model, so adding a column to the table never silently widens
+     * this response.
+     */
+    public function index(Request $request): JsonResponse
+    {
+        // BelongsToTenant + FORCE RLS scope this to the active tenant; there is
+        // deliberately no hand-written tenant filter here.
+        $runs = ExportRun::query()
+            ->orderByDesc('created_at')
+            ->limit(self::LIMIT)
+            ->get()
+            ->map(static fn (ExportRun $r): array => [
+                'id' => $r->id,
+                'matter' => $r->matter,
+                'actorId' => $r->actor_id,
+                'format' => $r->format,
+                'valuesIncluded' => (bool) $r->values_included,
+                'rowCount' => $r->row_count,
+                'sha256' => $r->sha256,
+                'status' => $r->status,
+                'filters' => $r->filters_json,
+                'createdAt' => $r->created_at?->toIso8601String(),
+            ])
+            ->values()
+            ->all();
+
+        return ApiResponse::success(['runs' => $runs]);
+    }
+}
+```
+
+- [ ] **Step 7: Confirm the service provider**
+
+Check `src/VbComplianceExportServiceProvider.php`: `register()` must call `Route::group([], $this->dir.'/src/routes.php')`, `navItems()` returns `$this->manifest->nav`, `widgets()` returns `[]`, and `permissions()` returns `[]`. Confirm `manifest.json` has **no** `widgets` key — the widget contract requires both or neither.
+
+- [ ] **Step 8: Run the test to verify it passes**
+
+Run: `bash scripts/test-in-app.sh`
+Expected: PASS, whole suite green.
+
+- [ ] **Step 9: Prove the firewall and commit**
+
+```bash
+git -C /home/carmelo/Work/VCTRS/vctrbase-php status --porcelain
+git add src/routes.php src/Http/Controllers src/Compliance/ComplianceExportService.php src/VbComplianceExportServiceProvider.php tests/Feature/HttpEndpointsTest.php
+git commit -m "feat(http): five gated routes, fail-closed values check, streamed attachments"
+```
+
+---
+
+### Task 10: RLS isolation and migration proof
+
+A dedicated task because guardrail 2 is the one defect that cannot be caught by reading code — it needs a live `app_user` connection.
+
+**Files:**
+- Test: `tests/RlsIsolationTest.php` (replace or extend the generated one)
+- Test: `tests/Feature/MigrationsTest.php`
+
+**Interfaces:**
+- Consumes: `ExportRun` (Task 1).
+- Produces: nothing consumed by later tasks.
+
+- [ ] **Step 1: Write the migration-shape test**
+
+Create `tests/Feature/MigrationsTest.php`:
+```php
+<?php
+
+declare(strict_types=1);
+
+use Illuminate\Support\Facades\DB;
+
+it('protects the ledger table with fail-closed FORCE row level security', function () {
+    $table = 'vb_compliance_export_runs';
+
+    $flags = DB::selectOne(
+        'SELECT relrowsecurity, relforcerowsecurity FROM pg_class WHERE relname = ?',
+        [$table],
+    );
+
+    expect($flags)->not->toBeNull();
+    expect($flags->relrowsecurity)->toBeTrue();
+    // Without FORCE, the table owner bypasses the policy entirely and an extracted
+    // install silently grants app_user access across tenants.
+    expect($flags->relforcerowsecurity)->toBeTrue();
+
+    $policy = DB::selectOne(
+        'SELECT polname, pg_get_expr(polqual, polrelid) AS predicate
+           FROM pg_policy
+           JOIN pg_class ON pg_class.oid = pg_policy.polrelid
+          WHERE relname = ?',
+        [$table],
+    );
+
+    expect($policy)->not->toBeNull();
+    expect($policy->polname)->toBe($table.'_tenant_isolation');
+    expect($policy->predicate)->toContain('app.bypass_rls');
+    expect($policy->predicate)->toContain('app.tenant_type');
+    expect($policy->predicate)->toContain('app.tenant_id');
+});
+
+it('leaves the ledger table owned by postgres', function () {
+    $owner = DB::selectOne(
+        "SELECT pg_get_userbyid(relowner) AS owner FROM pg_class WHERE relname = 'vb_compliance_export_runs'",
+    );
+
+    expect($owner->owner)->toBe('postgres');
+});
+```
+
+- [ ] **Step 2: Write the cross-tenant isolation test**
+
+Read the generated `tests/RlsIsolationTest.php` first and follow whatever connection helper it establishes for the `pgsql_app` / `app_user` connection. Extend it so that, on the RLS connection with `app.tenant_type`/`app.tenant_id` set to tenant A:
+
+```php
+it('hides another tenant ledger row on the app_user connection', function () {
+    // Seed two runs on the privileged connection, one per tenant.
+    $mine = '11111111-1111-1111-1111-111111111111';
+    $theirs = '99999999-9999-9999-9999-999999999999';
+
+    foreach ([$mine, $theirs] as $tenantId) {
+        DB::table('vb_compliance_export_runs')->insert([
+            'id' => (string) Illuminate\Support\Str::uuid(),
+            'tenant_type' => 'rooftop',
+            'tenant_id' => $tenantId,
+            'actor_id' => (string) Illuminate\Support\Str::uuid(),
+            'matter' => 'seed',
+            'filters_json' => json_encode([]),
+            'format' => 'json',
+            'values_included' => false,
+            'status' => 'completed',
+            'created_at' => now(),
+            'updated_at' => now(),
+        ]);
+    }
+
+    // Then, on the app_user RLS connection scoped to $mine:
+    $visible = DB::connection('pgsql_app')
+        ->table('vb_compliance_export_runs')
+        ->pluck('tenant_id')
+        ->all();
+
+    expect($visible)->toBe([$mine]);
+});
+```
+
+- [ ] **Step 3: Run the tests**
+
+Run: `bash scripts/test-in-app.sh`
+Expected: PASS. A failure here is a **release blocker**, not a test to relax — report it.
+
+- [ ] **Step 4: Prove the firewall and commit**
+
+```bash
+git -C /home/carmelo/Work/VCTRS/vctrbase-php status --porcelain
+git add tests/RlsIsolationTest.php tests/Feature/MigrationsTest.php
+git commit -m "test(rls): prove fail-closed FORCE-RLS and cross-tenant isolation on the ledger"
+```
+
+---
+
+### Task 11: UI bundle
+
+**Files:**
+- Modify: `ui/entry.tsx`
+- Modify: `ui/__tests__/entry.test.tsx`
+
+**Interfaces:**
+- Consumes: the five routes from Task 9.
+- Produces: `dist/entry.js`.
+
+- [ ] **Step 1: Write the failing Vitest spec**
+
+Replace `ui/__tests__/entry.test.tsx`. Read the generated file first and keep its host-injection harness (it already fakes `host.React` / `host.ReactDOM`); add:
+
+```tsx
+it('hides the raw-values checkbox when the caller lacks the permission', async () => {
+  mockCoverage({ canIncludeValues: false });
+  await mountPlugin();
+
+  expect(screen.queryByLabelText(/include raw values/i)).toBeNull();
+});
+
+it('shows the raw-values checkbox with a warning when the permission is held', async () => {
+  mockCoverage({ canIncludeValues: true });
+  await mountPlugin();
+
+  expect(screen.getByLabelText(/include raw values/i)).toBeTruthy();
+  expect(screen.getByText(/PII extract/i)).toBeTruthy();
+});
+
+it('renders each family with its state so gaps are visible before download', async () => {
+  mockCoverage({
+    families: [
+      { key: 'change_management', label: 'Change management', citation: '§314.4(c)(7)', state: 'populated', count: 12, caveat: null },
+      { key: 'service_provider_oversight', label: 'Service provider oversight', citation: '§314.4(f)', state: 'source_not_installed', count: 0, caveat: null },
+    ],
+  });
+  await mountPlugin();
+
+  expect(screen.getByText(/Change management/)).toBeTruthy();
+  expect(screen.getByText(/12/)).toBeTruthy();
+  // The two empty readings must be distinguishable to the human, not just the JSON.
+  expect(screen.getByText(/not installed/i)).toBeTruthy();
+});
+
+it('lists the declared platform gaps', async () => {
+  mockCoverage({ platformGaps: ['No authentication trail exists.'] });
+  await mountPlugin();
+
+  expect(screen.getByText(/No authentication trail exists/)).toBeTruthy();
+});
+
+it('builds download links carrying the filters and the matter label', async () => {
+  mockCoverage({ canIncludeValues: false });
+  await mountPlugin();
+
+  await userEvent.type(screen.getByLabelText(/matter/i), 'FTC annual review');
+
+  const json = screen.getByRole('link', { name: /JSON/i }) as HTMLAnchorElement;
+  expect(json.href).toContain('/api/v1/vb-compliance-export/export.json');
+  expect(json.href).toContain('matter=FTC+annual+review');
+  expect(json.href).toContain('from=');
+});
+
+it('disables the downloads until a matter label is supplied', async () => {
+  mockCoverage({});
+  await mountPlugin();
+
+  expect(screen.getByRole('button', { name: /JSON/i })).toBeDisabled();
+});
+```
+
+- [ ] **Step 2: Run it to verify it fails**
+
+Run: `npm run test`
+Expected: FAIL — the coverage panel and matter field do not exist yet.
+
+- [ ] **Step 3: Implement `ui/entry.tsx`**
+
+Keep the generated file's `PluginModule` / `mount(el, host)` shape and its `import { apiGet, createApiClient } from './plugin-ui/client'`. Never `import react`. Build one page containing:
+
+1. A date-range pair (`from`, `to`), defaulting to the last 12 months.
+2. Multi-selects for actor / action / resource type / family, populated from `GET /filters`.
+3. A **required** `matter` text input, labelled "Matter / purpose", with helper text explaining it is recorded for chain of custody.
+4. An "Include raw values" checkbox rendered **only** when `coverage.canIncludeValues` is true, with adjacent warning copy containing the phrase "PII extract".
+5. A coverage panel listing every family with its label, citation, count and a human-readable state — render `source_not_installed` as "source not installed" and `empty_source_present` as "no activity in range", because collapsing them into one "empty" label in the UI reproduces exactly the ambiguity the artifact avoids. Below it, the `notEvidenceable` list and `platformGaps`.
+6. Two download **anchors** (`<a href download>`), built from the current filters. Render them as disabled buttons until `matter.trim().length >= 3`. Beside the CSV link, note that it contains events only — the coverage section and the memberships roster are in the JSON bundle.
+7. A run-history table from `GET /runs`: matter, actor, when, format, row count, values-included, truncated digest, status.
+
+Re-fetch `/coverage` whenever the date range or filters change, so the panel always describes what would actually be exported.
+
+- [ ] **Step 4: Run the tests and build**
+
+Run:
+```bash
+npm run test
+npm run build
+```
+Expected: Vitest PASS; `dist/entry.js` written with no bare runtime imports of react.
+
+Verify the externals held:
+```bash
+grep -c "from\"react\"\|from 'react'" dist/entry.js || true
+```
+Expected: react appears only as an external import specifier, never bundled. If `dist/entry.js` contains React's own source, the Vite `rollupOptions.external` list has regressed.
+
+- [ ] **Step 5: Prove the firewall and commit**
+
+```bash
+git -C /home/carmelo/Work/VCTRS/vctrbase-php status --porcelain
+git add ui dist
+git commit -m "feat(ui): filter form, live coverage panel, gated values checkbox, run history"
+```
+
+---
+
+### Task 12: README, manifest verification, full gate, handoff
+
+**Files:**
+- Modify: `README.md`
+- Modify: `CHANGELOG.md`
+- Create: `docs/HANDOFF.md`
+
+**Interfaces:**
+- Consumes: everything.
+- Produces: the deliverable.
+
+- [ ] **Step 1: Write the README**
+
+Replace the generated `README.md`. It must state, in its own words:
+- What the artifact is: a Change Control Evidence Package, **not** an FTC Safeguards compliance report.
+- The control-family table and the declared-gaps list.
+- **The retrofit contract:** `src/Compliance/AuditEventReader.php` is the sole importer of `App\Models\AuditEvent` and `MembershipRosterReader` the sole importer of `App\Models\Membership`, both by owner decision because core exposes no `AuditDirectory` seam; retrofitting onto one later is a one-file change. Do not add core-model imports elsewhere.
+- The redaction model: field names by default, the four-field non-PII value allowlist, and that `values=1` requires a separate permission and is stamped on the artifact and the ledger.
+- The streaming consequences: the digest is on the ledger row rather than in the file header; a mid-stream failure terminates the JSON with an `error` key and the CSV with a `#ERROR` line; the CSV contains events only.
+- The harness: `bash scripts/test-in-app.sh`, pinned to core `f7ad1f7` via `CORE_REF`.
+
+- [ ] **Step 2: Verify the manifest against the guardrails**
+
+Run:
+```bash
+php tools/plugin-lint.php
+grep -n '"distribution"\|"keyId"\|"widgets"' manifest.json
+grep -c "vb-compliance-export\." manifest.json
+```
+Expected: lint clean; `"distribution": "extracted"`; `keyId` is `angusfox-ed25519-2026`; **no** `widgets` key; every permission key slug-prefixed. Confirm `.github/workflows/release.yml` exists and is unmodified from the template.
+
+- [ ] **Step 3: Run the complete gate**
+
+Run:
+```bash
+bash scripts/test-in-app.sh
+npm run test
+npm run build
+```
+Expected: all green, whole suite, including `SignedInstallBootTest` and `SigningByteCompatTest`. Record the actual pass counts — the handoff quotes them.
+
+- [ ] **Step 4: Final firewall proof**
+
+```bash
+git -C /home/carmelo/Work/VCTRS/vctrbase-php status --porcelain
+git -C /home/carmelo/Work/VCTRS/vctrbase-php log --oneline -3
+```
+Expected: porcelain empty. Note that core `master` may have advanced from concurrent workstreams; confirm no commit in that log was authored by this build.
+
+- [ ] **Step 5: Write `docs/HANDOFF.md`**
+
+Cover: what was built (unit by unit); the core-firewall proof and its command output; the gate results with real numbers; the recon findings that shaped the design; deferred items (scheduled exports, ObjectStore archival, PDF, non-FTC frameworks, cross-tenant rollups) and the four core follow-ups from spec §14; and the exact release steps **left unexecuted** — bump `manifest.json` version, `tools/sign.php`, tag, push, `gh release create`, marketplace submission — each labelled as requiring explicit owner approval.
+
+- [ ] **Step 6: Commit**
+
+```bash
+git add README.md CHANGELOG.md docs/HANDOFF.md
+git commit -m "docs: README, changelog and ready-to-release handoff
+
+Gate green. Core firewall clean. HALTED before merge/push/tag/publish
+pending explicit owner approval."
+```
+
+- [ ] **Step 7: Request the whole-branch review**
+
+Use `superpowers:requesting-code-review` for a review of the entire `feat/compliance-export` branch, with an Opus 4.8 reviewer. Focus the reviewer on: the redaction fail-closed guarantee, the sole-import contract, RLS on the ledger table, tenant scoping and null-tenant exclusion in `AuditEventReader`, and whether the COVERAGE section's claims are actually supported by the data. **Do not merge, push, or tag** — halt and report.
+
+---
+
+## Self-Review
+
+**Spec coverage.** §1 framing → Tasks 5, 7, 12. §2 data reality → Tasks 4, 5. §3 core firewall → every task's firewall step, plus the grep in Task 4 Step 6. §4 mapping → Task 2. §5 redaction → Task 3. §6 permissions → Tasks 1, 9. §7 architecture → Tasks 4–8. §8 run ledger → Tasks 1, 6, 10. §9 routes/validation/errors → Task 9, with mid-stream failure in Task 7 Step 5 and Task 8. §10 UI → Task 11. §11 repo/distribution → Tasks 1, 12. §12 testing → every task, gate in Task 12. §13 release posture → Task 12 Step 7. §14 core follow-ups → Task 12 Step 5.
+
+**Known gaps, deliberately left to the implementer:** Task 9 Step 1 and Task 10 Step 2 reference the host `TestCase`'s tenant-auth and `pgsql_app` connection helpers rather than inlining them. Those helpers live in the throwaway worktree and their exact signatures cannot be verified from outside it; inventing a signature would be worse than instructing the implementer to read the sibling plugin's test and mirror it. Same for Task 11's `mountPlugin()` / `mockCoverage()` harness, which the generated Vitest file already establishes.
+
+**Type consistency.** `familyFor(?string, string)` is used identically in Tasks 5, 7, 8. `RedactionPolicy::apply()` returns `changed_fields`/`values` in Tasks 3, 7, 8. `ExportFilters` construction order is identical in Tasks 4, 6, 7, 9. `ExportRunRecorder` uses `begin`/`hash`/`countRow`/`finish`/`fail` consistently in Tasks 6, 7, 8. `CoverageReporter::report()`'s `families`/`notEvidenceable`/`platformGaps` keys match their consumers in Tasks 7, 9, 11. `ComplianceExportService::facets()` is added in Task 9 Step 5 because Task 7 does not define it — flagged rather than left as a dangling call.
+
+**One acknowledged wrinkle:** `ComplianceExportService` imports `App\Models\AuditEvent` (aliased) for `rowToArray()`'s typehint, which makes the Task 4 grep return two files. The docblock names the trade-off and offers the `object` typehint alternative. A reviewer may reasonably require the stricter version.

@@ -107,8 +107,8 @@ it changes what the artifact claims to a regulator.
 | Authorised user activity monitoring | (c)(8) | Per-actor mutation summary (counts by action × resource) | `audit_events` |
 | Sensitive-data access monitoring | (c)(8) | Who viewed which employee's PII, and when | `audit_events` where `action='read'` AND `procedure='staff-hub.viewEmployeePII'` — the platform's only read log; `source_not_installed` without staff-hub |
 | Access controls | (c)(1) | Current role roster: `role_key`, `status`, `invited_by`, granted-at | `memberships` (state snapshot, not events) |
-| Personnel / security awareness training | (e) | Training completion and certification lifecycle | `staff_hub_training_records` (`procedure='training.record'`), `training_modules`, `staff_certifications` |
-| Service provider oversight | (f) | Vendor onboarding, document and credential lifecycle | `vendor_profiles`, `vendor_documents`, `vendor_credentials` |
+| Personnel / security awareness training | (e) | Training completion and certification lifecycle | `staff_hub_training_records`, `training_modules`, `oem_cert_staff_certifications`, `oem_cert_requirements` |
+| Service provider oversight | (f) | Vendor onboarding, document and credential lifecycle | `vendor_profiles`, `vendor_documents`, `vendor_credentials`, `vendor_onboarding` |
 | **Unclassified activity** | — | Any audited `resource_type` absent from the map | `audit_events` |
 
 ### The (c)(8) caveat — exact wording
@@ -123,14 +123,29 @@ would become misleading:
 
 ### Mapping mechanism
 
-- A **static** `ControlFamilyMap`: `resource_type`, narrowed by `procedure`/`action` where the
-  platform's own semantics demand it → family key. Hand-written and explicitly reviewed.
-- Exactly two narrowing rules exist, both driven by real writers found in core:
-  - `staff_hub_employees` + `action='read'` + `procedure='staff-hub.viewEmployeePII'`
-    → **Sensitive-data access monitoring**. Without the narrowing these rows would be
-    misfiled as change management, which is factually wrong — nothing changed.
-  - `staff_hub_training_records` + `procedure='training.record'` → **Personnel / training**.
-  Every other `resource_type` maps on `resource_type` alone.
+- `ControlFamilyMap` resolves a family from `(resource_type, action, procedure)` using an
+  **action-derived default plus explicit table overrides**, rather than an exhaustive
+  table→family list. Table overrides are checked first; otherwise `create`/`update` →
+  change management, `delete` → disposal & retention, `read` → sensitive-data access.
+
+  This is deliberate. An exhaustive list of all ~29 audited tables would silently misfile every
+  future plugin's records the day it is installed, and getting one table name wrong misfiles
+  evidence invisibly (the spec itself originally had `staff_certifications` where the real table
+  is `oem_cert_staff_certifications`). With an action-derived default, a newly installed plugin's
+  record changes land in change management — which is *correct*, since a record change is change
+  management — and `unclassified` narrows to its true meaning: an `action` verb the map does not
+  recognise. Overrides carry only the two families that are about *what* the record is rather
+  than *what happened to it*.
+- Verified override tables — personnel/training: `staff_hub_training_records`, `training_modules`,
+  `oem_cert_staff_certifications`, `oem_cert_requirements`. Service-provider oversight:
+  `vendor_profiles`, `vendor_documents`, `vendor_credentials`, `vendor_onboarding` (the last is
+  mapped for future-proofing but is **not** currently in `AuditableRegistry`, so it emits no rows
+  today). A `delete` on an override table still resolves to disposal & retention.
+- `action='read'` is what routes the `staff-hub.viewEmployeePII` rows to **sensitive-data access
+  monitoring**. Without that rule they would land in change management on the strength of their
+  `staff_hub_employees` resource type, which is factually wrong — nothing changed. `procedure` is
+  carried through onto every exported row so a reader can see *which* read it was, but it is not
+  itself a routing input.
 - Anything unmapped falls into **Unclassified activity** and is still exported. Silent dropping
   is forbidden — a newly installed plugin's events must remain visible.
 - Every family reports exactly one of **three states**, and conflating them is the failure mode
