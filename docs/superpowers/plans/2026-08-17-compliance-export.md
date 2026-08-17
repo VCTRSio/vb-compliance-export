@@ -63,6 +63,7 @@ Produces a gate-green skeleton with the FORCE-RLS ledger table and nothing domai
 - Create (generated): the whole module skeleton — `manifest.json`, `src/VbComplianceExportServiceProvider.php`, `src/routes.php`, `src/Models/ExportRun.php`, `src/Http/Controllers/{ExportsController,RunsController}.php`, `database/migrations/*_create_vb_compliance_export_runs_table.php`, `ui/entry.tsx`, `ui/plugin-ui/client.ts`, `ui/__tests__/entry.test.tsx`, `tests/{SignedInstallBootTest,SigningByteCompatTest,bootstrap}.php`, `scripts/{test-in-app.sh,build-zip.sh}`, `tools/{sign,verify,plugin-lint}.php`, `.github/workflows/{release,ci}.yml`, `package.json`, `vite.plugin.config.ts`, `LICENSE`, `CHANGELOG.md`
 - Modify: `scripts/test-in-app.sh` (pin core ref; add the committed plugin pre-migrate)
 - Modify: `src/Models/ExportRun.php` (casts, `$hidden`)
+- Create: `docs/test-harness-notes.md` (real helper signatures for Tasks 9–11)
 
 **Interfaces:**
 - Consumes: nothing.
@@ -216,7 +217,23 @@ npm run build
 ```
 Expected: Pest green including `SignedInstallBootTest` and `SigningByteCompatTest`; Vitest green; `dist/entry.js` written. If `SignedInstallBootTest` fails on an un-substituted assertion marker, report it — the generator injects those from the spec (`injectBootTestAssertions`) and a marker left behind is a real generator finding.
 
-- [ ] **Step 8: Prove the core firewall, then commit**
+- [ ] **Step 8: Capture the real test-harness helper signatures**
+
+Tasks 9–11 need three things this plan cannot state from outside the worktree: how a test authenticates a user into a tenant with a given permission set, how it reaches the `app_user` RLS connection, and how the generated Vitest spec fakes host injection. Resolve them **once, here**, so three later implementers do not each derive them differently.
+
+The worktree exists after Step 7. Read, in it:
+- `tests/Feature/Plugins/VbGratitude/Feature/HttpEndpointsTest.php` and whatever `TestCase` / `Pest.php` helper it uses to act as a tenant user with permissions
+- the worktree's own RLS tests (`grep -rl "pgsql_app" tests/`) for how the RLS connection is obtained and how `app.tenant_type` / `app.tenant_id` get set
+- this repo's generated `ui/__tests__/entry.test.tsx` for its host-injection mount harness
+
+Write `docs/test-harness-notes.md` recording, for each: the exact helper name, its real signature, and a minimal copy-paste usage snippet. Where no helper exists, say so and record the concrete setup lines needed instead. Do **not** invent a helper that isn't there.
+
+```bash
+git -C /home/carmelo/Work/VCTRS/vctrbase-php status --porcelain
+```
+Expected: empty — this step only reads the worktree.
+
+- [ ] **Step 9: Prove the core firewall, then commit**
 
 ```bash
 git -C /home/carmelo/Work/VCTRS/vctrbase-php status --porcelain
@@ -229,7 +246,8 @@ git commit -m "feat(scaffold): generate vb-compliance-export module skeleton
 
 Ledger table vb_compliance_export_runs with fail-closed FORCE-RLS.
 Harness pinned to core f7ad1f7 (never HEAD - core master moves mid-build)
-with a committed plugin pre-migrate instead of a beforeEach hook."
+with a committed plugin pre-migrate instead of a beforeEach hook.
+Records the real test-harness helper signatures for later tasks."
 ```
 
 ---
@@ -1840,23 +1858,32 @@ it('carries the memberships roster as the access-controls snapshot', function ()
 });
 
 it('counts every emitted row on the recorder', function () {
+    // Exercises the writer/recorder seam end to end: begin() persists the row,
+    // write() must call countRow() per event, and finish() must land that count
+    // and a digest over exactly the bytes emitted.
     $recorder = new ExportRunRecorder;
-    $buffer = '';
-    $writer = new JsonBundleWriter(new RedactionPolicy(false), $recorder);
-
-    $writer->write(
-        function (string $c) use (&$buffer): void { $buffer .= $c; },
-        new \Vctrs\Plugins\VbComplianceExport\Compliance\ExportFilters(
-            'rooftop', '11111111-1111-1111-1111-111111111111',
-            \Carbon\Carbon::parse('2026-01-01'), \Carbon\Carbon::parse('2026-12-31'),
-        ),
-        [], (new \Vctrs\Plugins\VbComplianceExport\Compliance\CoverageReporter)->report([]),
-        [eventRow(), eventRow(['id' => 'evt-2'])], [], [],
+    $filters = new \Vctrs\Plugins\VbComplianceExport\Compliance\ExportFilters(
+        'rooftop', '11111111-1111-1111-1111-111111111111',
+        \Carbon\Carbon::parse('2026-01-01'), \Carbon\Carbon::parse('2026-12-31'),
     );
 
-    // No begin(), so nothing persists -- but the counter still advanced, which is
-    // what finish() will write to the ledger in the wired-up path.
-    expect($buffer)->toContain('evt-2');
+    $run = $recorder->begin($filters, 'actor-1', 'seam check', 'json', false);
+
+    $buffer = '';
+    (new JsonBundleWriter(new RedactionPolicy(false), $recorder))->write(
+        function (string $c) use (&$buffer): void { $buffer .= $c; },
+        $filters,
+        [],
+        (new \Vctrs\Plugins\VbComplianceExport\Compliance\CoverageReporter)->report([]),
+        [eventRow(), eventRow(['id' => 'evt-2'])],
+        [],
+        [],
+    );
+
+    $recorder->finish();
+
+    expect($run->refresh()->row_count)->toBe(2);
+    expect($run->sha256)->toBe(hash('sha256', $buffer));
 });
 ```
 
@@ -2102,17 +2129,15 @@ declare(strict_types=1);
 
 namespace Vctrs\Plugins\VbComplianceExport\Compliance;
 
-use App\Models\AuditEvent as CoreAuditEvent;
 use Symfony\Component\HttpFoundation\StreamedResponse;
 use Throwable;
 
 /**
  * Orchestration: reader -> map -> redaction -> formatter -> recorder.
  *
- * NOTE ON THE IMPORT ABOVE: it is a typehint-only alias used by rowToArray()'s
- * docblock. If a reviewer would rather see zero AuditEvent references outside
- * AuditEventReader, drop it and type the parameter as object -- the sole-import
- * contract is about who QUERIES the model, but keeping the grep clean is cheap.
+ * This file deliberately does NOT import App\Models\AuditEvent. rowToArray() takes
+ * `object` so that AuditEventReader remains the single grep-provable importer of the
+ * core model, keeping the future AuditDirectory retrofit a one-file change.
  */
 final class ComplianceExportService
 {
@@ -2251,8 +2276,12 @@ final class ComplianceExportService
         }
     }
 
-    /** @return array<string, mixed> */
-    private function rowToArray(CoreAuditEvent $e): array
+    /**
+     * @param  object  $e  an App\Models\AuditEvent, typed loosely on purpose -- see the
+     *                     class docblock's note on the sole-import contract.
+     * @return array<string, mixed>
+     */
+    private function rowToArray(object $e): array
     {
         return [
             'id' => $e->id,
@@ -3289,8 +3318,8 @@ Use `superpowers:requesting-code-review` for a review of the entire `feat/compli
 
 **Spec coverage.** §1 framing → Tasks 5, 7, 12. §2 data reality → Tasks 4, 5. §3 core firewall → every task's firewall step, plus the grep in Task 4 Step 6. §4 mapping → Task 2. §5 redaction → Task 3. §6 permissions → Tasks 1, 9. §7 architecture → Tasks 4–8. §8 run ledger → Tasks 1, 6, 10. §9 routes/validation/errors → Task 9, with mid-stream failure in Task 7 Step 5 and Task 8. §10 UI → Task 11. §11 repo/distribution → Tasks 1, 12. §12 testing → every task, gate in Task 12. §13 release posture → Task 12 Step 7. §14 core follow-ups → Task 12 Step 5.
 
-**Known gaps, deliberately left to the implementer:** Task 9 Step 1 and Task 10 Step 2 reference the host `TestCase`'s tenant-auth and `pgsql_app` connection helpers rather than inlining them. Those helpers live in the throwaway worktree and their exact signatures cannot be verified from outside it; inventing a signature would be worse than instructing the implementer to read the sibling plugin's test and mirror it. Same for Task 11's `mountPlugin()` / `mockCoverage()` harness, which the generated Vitest file already establishes.
+**Test-harness helpers — resolved in pre-flight.** Tasks 9–11 depend on the host `TestCase`'s tenant-auth helper, the `pgsql_app` RLS connection, and the generated Vitest host-injection harness. None can be verified from outside the throwaway worktree, and inventing signatures would be worse than discovering them. Rather than leave three tasks working from prose, **Task 1 Step 8** now resolves all three once and records them in `docs/test-harness-notes.md`, which the Task 9–11 briefs reference. Where a helper turns out not to exist, that step records the concrete setup lines instead.
 
 **Type consistency.** `familyFor(?string, string)` is used identically in Tasks 5, 7, 8. `RedactionPolicy::apply()` returns `changed_fields`/`values` in Tasks 3, 7, 8. `ExportFilters` construction order is identical in Tasks 4, 6, 7, 9. `ExportRunRecorder` uses `begin`/`hash`/`countRow`/`finish`/`fail` consistently in Tasks 6, 7, 8. `CoverageReporter::report()`'s `families`/`notEvidenceable`/`platformGaps` keys match their consumers in Tasks 7, 9, 11. `ComplianceExportService::facets()` is added in Task 9 Step 5 because Task 7 does not define it — flagged rather than left as a dangling call.
 
-**One acknowledged wrinkle:** `ComplianceExportService` imports `App\Models\AuditEvent` (aliased) for `rowToArray()`'s typehint, which makes the Task 4 grep return two files. The docblock names the trade-off and offers the `object` typehint alternative. A reviewer may reasonably require the stricter version.
+**Sole-import contract — resolved in pre-flight.** An earlier draft had `ComplianceExportService` import `App\Models\AuditEvent` for a typehint, which would have made Task 4 Step 6's grep return two files and read as a contract violation. `rowToArray()` now takes `object`, so `AuditEventReader` is the single grep-provable importer and the retrofit claim is literally true.
