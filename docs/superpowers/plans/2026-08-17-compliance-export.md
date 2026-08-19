@@ -2240,8 +2240,9 @@ final class CoverageReporter
     private const PLATFORM_GAPS = [
         'No authentication trail exists. Logins, logouts and failed sign-in attempts are '
             .'not recorded anywhere in the platform.',
-        'No network or session origin is recorded. The audit table has ip_address and '
-            .'user_agent columns, but nothing writes them, so they are always empty.',
+        'No network or session origin is recorded: no IP address and no user agent. '
+            .'The audit table has ip_address and user_agent columns, but nothing writes '
+            .'them, so they are always empty.',
         'Customer records are not audited. Access to and modification of the customers '
             .'table produces no audit events.',
         'Scheduled retention enforcement is invisible. Retention purges delete through the '
@@ -2250,7 +2251,7 @@ final class CoverageReporter
     ];
 
     /**
-     * @param  array<int, array{actor_id: string|null, resource_type: string|null, action: string, total: int}>  $aggregate
+     * @param  array<int, array{actor_id: string|null, resource_type: string|null, action: string, is_soft_removal?: bool, total: int}>  $aggregate
      * @param  array<int, string>|null  $installedTables  test seam; defaults to the live registry
      * @return array{families: array<int, array{key: string, label: string, citation: string, state: string, count: int, caveat: string|null}>, notEvidenceable: array<int, array{citation: string, subject: string, reason: string}>, platformGaps: array<int, string>}
      */
@@ -2261,7 +2262,9 @@ final class CoverageReporter
             $family = ControlFamilyMap::familyFor(
                 $row['resource_type'],
                 $row['action'],
-                $row['is_soft_removal'],
+                // Live aggregate() rows always carry the flag; the ?? keeps a
+                // hand-built fixture from fataling on an undefined key.
+                $row['is_soft_removal'] ?? false,
             );
             $counts[$family] = ($counts[$family] ?? 0) + $row['total'];
         }
