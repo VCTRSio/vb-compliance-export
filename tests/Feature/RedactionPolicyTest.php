@@ -174,7 +174,47 @@ it('withholds a json payload arriving as a raw string on an allowlisted field', 
         ['status' => '{"state":"terminated","note":"hr@acme.test"}'],
     );
 
-    expect($out['values']['status']['after'])->toBe(['withheld' => 'json']);
+    expect($out['values']['status']['after'])->toBe(['withheld' => 'structured']);
+});
+
+it('withholds a malformed or truncated structured payload', function () {
+    // A varchar overflow truncates a JSON write; under a parse-success gate the
+    // remaining fragment -- still carrying the PII -- would leak verbatim.
+    $p = new RedactionPolicy(false);
+
+    foreach ([
+        '{"ssn":"111-11-1111"',
+        '["111-11-1111"',
+        "{'ssn':'111-11-1111'}",
+        '{"ssn":"111-11-1111",}',
+        '{"ssn":"111-11-1111"} trailing',
+        'a:1:{s:3:"ssn";s:11:"111-11-1111";}',
+    ] as $payload) {
+        $out = $p->apply(['status' => 'ok'], ['status' => $payload]);
+        expect($out['values']['status']['after'])->toBe(['withheld' => 'structured']);
+    }
+});
+
+it('does not mask a real change between two uninspectable values', function () {
+    // Any two objects previously canonicalised to the same gettype() token.
+    $a = new stdClass;
+    $a->x = 1;
+    $b = new stdClass;
+    $b->x = 2;
+
+    expect((new RedactionPolicy(false))->apply(['o' => $a], ['o' => $b])['changed_fields'])
+        ->toBe(['o']);
+});
+
+it('does not mask a formatting change that no cast produces', function () {
+    // Leading zeros, surrounding whitespace and a leading + are never introduced by a
+    // cast round-trip, so normalising them away would suppress a real edit.
+    $p = new RedactionPolicy(false);
+
+    foreach ([['0007', '7'], ['00', '0'], [' 1', '1'], ['+5', '5'], ['-0', '0']] as [$before, $after]) {
+        expect($p->apply(['code' => $before], ['code' => $after])['changed_fields'])
+            ->toBe(['code']);
+    }
 });
 
 it('does not mask a real change in a high-precision number', function () {
@@ -268,7 +308,8 @@ it('keeps a numeric field name as a string key in values', function () {
     // (string) cast cannot survive in the key ITSELF -- array_keys() reports int 0.
     // What must hold, and what consumers depend on, is that the values entry is
     // addressable by exactly the name reported in changed_fields, and that the two
-    // key sets agree.
+    // key sets agree. NOTE for Tasks 7/8: a values map keyed only by a numeric name
+    // json_encodes as a JSON ARRAY, not an object.
     expect($out['changed_fields'])->toBe(['0']);
     expect(array_map(strval(...), array_keys($out['values'])))->toBe($out['changed_fields']);
     expect($out['values']['0']['before'])->toBe('v');

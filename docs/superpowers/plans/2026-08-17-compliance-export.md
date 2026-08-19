@@ -869,7 +869,7 @@ it('withholds a json payload arriving as a raw string on an allowlisted field', 
         ['status' => '{"state":"terminated","note":"hr@acme.test"}'],
     );
 
-    expect($out['values']['status']['after'])->toBe(['withheld' => 'json']);
+    expect($out['values']['status']['after'])->toBe(['withheld' => 'structured']);
 });
 
 it('withholds a malformed or truncated structured payload', function () {
