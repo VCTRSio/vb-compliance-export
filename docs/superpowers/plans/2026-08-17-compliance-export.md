@@ -3216,27 +3216,57 @@ it('emits a single valid JSON document', function () {
 it('leads with the header and the coverage section', function () {
     [, $d] = bundle();
 
-    expect(array_slice(array_keys($d), 0, 2))->toBe(['header', 'coverage']);
+    // A reader must meet the caveats before the evidence, and a header already on the
+    // wire is what lets a failed stream close into a document that still parses.
+    expect(array_slice(array_keys($d), 0, 3))->toBe(['header', 'coverage', 'events']);
     expect($d['header']['runId'])->toBe('run-1');
     expect($d['coverage']['platformGaps'])->toHaveCount(3);
     expect($d['coverage']['notEvidenceable'])->not->toBeEmpty();
 });
 
-it('groups events under their control family', function () {
+it('stamps every event with its control family', function () {
+    // The artifact is a FLAT stream -- grouping would force the whole result set into
+    // memory before the first byte. The grouping stays legible via this field plus the
+    // coverage section, which carries each family's label, citation, state and count.
     [, $d] = bundle(false, [eventRow(), eventRow(['id' => 'evt-2', 'action' => 'delete'])]);
 
-    $cm = collect($d['families'])->firstWhere('key', M::CHANGE_MANAGEMENT);
-    $dr = collect($d['families'])->firstWhere('key', M::SECURE_DISPOSAL);
+    expect($d['events'])->toHaveCount(2);
+    expect(collect($d['events'])->pluck('controlFamily')->all())
+        ->toEqualCanonicalizing([M::CHANGE_MANAGEMENT, M::SECURE_DISPOSAL]);
+    expect($d['events'][0]['resourceId'])->toBe('veh-1');
+});
 
-    expect($cm['events'])->toHaveCount(1);
-    expect($dr['events'])->toHaveCount(1);
-    expect($cm['events'][0]['resourceId'])->toBe('veh-1');
+it('closes a failed stream into a document that still parses', function () {
+    // An unparseable body is indistinguishable from a truncation in transit, and in a
+    // discovery dispute that difference matters.
+    $buffer = '';
+    $emit = function (string $c) use (&$buffer): void { $buffer .= $c; };
+
+    $recorder = new ExportRunRecorder;
+    $writer = new JsonBundleWriter(new RedactionPolicy(false), $recorder);
+    $filters = bundleFilters();
+    $recorder->begin($filters, recorderActor(), 'matter', 'json', false);
+
+    $rows = (function () { yield eventRow(); throw new RuntimeException('connection lost'); })();
+
+    try {
+        $writer->write($emit, $filters, [], (new CoverageReporter)->report([]), $rows, [], []);
+    } catch (RuntimeException) {
+        $writer->abort($emit, 'run-1', 'Export failed before completion; this artifact is incomplete.');
+    }
+
+    $decoded = json_decode($buffer, true, 512, JSON_THROW_ON_ERROR);
+
+    expect($decoded['complete'])->toBeFalse();
+    expect($decoded['error']['runId'])->toBe('run-1');
+    expect($decoded)->toHaveKey('header');
+    expect($decoded['events'])->toHaveCount(1);
 });
 
 it('withholds values by default and never emits raw before/after payloads', function () {
     [$raw, $d] = bundle(false, [eventRow()]);
 
-    $event = collect($d['families'])->firstWhere('key', M::CHANGE_MANAGEMENT)['events'][0];
+    $event = $d['events'][0];
 
     expect($event['changedFields'])->toEqualCanonicalizing(['price', 'ssn']);
     expect($event['values'])->toBe([]);
@@ -3249,18 +3279,16 @@ it('stamps a full-value extract in the header and emits the values', function ()
     [, $d] = bundle(true, [eventRow()]);
 
     expect($d['header']['valuesIncluded'])->toBeTrue();
-    $event = collect($d['families'])->firstWhere('key', M::CHANGE_MANAGEMENT)['events'][0];
-    expect($event['values']['ssn'])->toBe(['before' => 'x', 'after' => 'y']);
+    $event = $d['events'][0];
+    expect($event['values']['ssn']['before'])->toBe('x');
+    expect($event['values']['ssn']['after'])->toBe('y');
 });
 
 it('carries the memberships roster as the access-controls snapshot', function () {
     [, $d] = bundle();
 
-    $ac = collect($d['families'])->firstWhere('key', M::ACCESS_CONTROLS);
-
-    expect($ac['roster'])->toHaveCount(1);
-    expect($ac['roster'][0]['role_key'])->toBe('rooftop_admin');
-    expect($ac['count'])->toBe(1);
+    expect($d['accessControlRoster'])->toHaveCount(1);
+    expect($d['accessControlRoster'][0]['role_key'])->toBe('rooftop_admin');
 });
 
 it('counts every emitted row on the recorder', function () {
@@ -3388,6 +3416,19 @@ final class JsonBundleWriter
      * @param  array<int, array<string, mixed>>  $roster
      * @param  array<int, array{actor_id: string|null, resource_type: string|null, action: string, total: int}>  $aggregate
      */
+    /** Tracks what is open, so abort() can close the document rather than truncate it. */
+    private bool $started = false;
+
+    private bool $eventsOpen = false;
+
+    /**
+     * @param  callable(string): void  $emit
+     * @param  array<string, mixed>  $header
+     * @param  array<string, mixed>  $coverage
+     * @param  iterable<array<string, mixed>>  $rows      normalised event arrays
+     * @param  array<int, array<string, mixed>>  $roster
+     * @param  array<int, array{actor_id: string|null, resource_type: string|null, action: string, is_soft_removal: bool, total: int}>  $aggregate
+     */
     public function write(
         callable $emit,
         ExportFilters $filters,
@@ -3402,71 +3443,82 @@ final class JsonBundleWriter
             $emit($chunk);
         };
 
-        // Buffer rows by family. Bounded by families, not by result-set size: each
-        // family's events are flushed as soon as that family is written.
-        $byFamily = [];
-        foreach ($rows as $row) {
-            $family = ControlFamilyMap::familyFor(
-                $row['resource_type'] ?? null,
-                (string) $row['action'],
-                ControlFamilyMap::isSoftRemoval(
-                    $row['before_json'] ?? null,
-                    $row['after_json'] ?? null,
-                    $row['procedure'] ?? null,
-                ),
-            );
-            $byFamily[$family][] = $this->normalise($row);
-            $this->recorder->countRow();
-        }
+        // Header and coverage FIRST, before a single row is touched. Two reasons, and
+        // both are load-bearing:
+        //
+        //  - A reader must meet the caveats before the evidence. That is the entire
+        //    point of the declared-gaps framing.
+        //  - Anything that throws from the row generator -- a dropped connection during
+        //    a multi-year keyset scan is the realistic case -- then happens with a
+        //    header already on the wire, so abort() can close a document that PARSES
+        //    and self-declares incomplete. An unparseable body is indistinguishable
+        //    from a truncation in transit, and in a discovery dispute that difference
+        //    matters.
+        $this->started = true;
 
         $out('{"header":'.$this->json($header + [
             'tenantType' => $filters->tenantType,
             'tenantId' => $filters->tenantId,
             'filters' => $filters->toArray(),
-            'valuesIncluded' => $this->redaction->includesAllValues(),
-            'valueDisclosure' => $this->redaction->disclosureLevel(),
         ]));
 
         $out(',"coverage":'.$this->json($coverage));
 
-        $out(',"families":[');
+        // Events are a FLAT stream, each carrying its own controlFamily, rather than
+        // nested under per-family sections. Grouping would force the whole result set
+        // into memory before the first byte -- O(total rows), and in a full-value
+        // export each entry carries raw before/after payloads. The regulator-legible
+        // grouping still lives in the coverage section, which carries every family's
+        // label, citation, state, count and caveat; a consumer groups on the field.
+        $out(',"events":[');
+        $this->eventsOpen = true;
 
         $first = true;
-        foreach ($coverage['families'] as $family) {
-            $key = $family['key'];
-            $events = $byFamily[$key] ?? [];
-
-            $section = [
-                'key' => $key,
-                'label' => $family['label'],
-                'citation' => $family['citation'],
-                'state' => $family['state'],
-                'caveat' => $family['caveat'],
-                'count' => $family['count'],
-                'events' => $events,
-            ];
-
-            // The access-controls family is a roster snapshot, never an event list,
-            // so it carries `roster` and its count is the roster size.
-            if ($key === ControlFamilyMap::ACCESS_CONTROLS) {
-                $section['roster'] = $roster;
-                $section['count'] = count($roster);
-                $section['state'] = $roster === []
-                    ? CoverageReporter::STATE_EMPTY_SOURCE_PRESENT
-                    : CoverageReporter::STATE_POPULATED;
-            }
-
-            // Activity monitoring is a derived per-actor summary, not a bucket.
-            if ($key === ControlFamilyMap::ACTIVITY_MONITORING) {
-                $section['events'] = [];
-                $section['actorSummary'] = $this->actorSummary($aggregate);
-            }
-
-            $out(($first ? '' : ',').$this->json($section));
+        foreach ($rows as $row) {
+            $out(($first ? '' : ',').$this->json($this->normalise($row)));
             $first = false;
+            $this->recorder->countRow();
         }
 
-        $out(']}');
+        $out(']');
+        $this->eventsOpen = false;
+
+        // The two families familyFor() can never populate, carried as their own keys.
+        $out(',"accessControlRoster":'.$this->json($roster));
+        $out(',"activitySummary":'.$this->json($this->actorSummary($aggregate)));
+
+        $out(',"complete":true}');
+    }
+
+    /**
+     * Close a document whose stream failed, so it still parses.
+     *
+     * Deliberately writes through $emit and NOT through $out: these bytes are not part
+     * of the evidence, and the ledger row keeps a null digest on this path.
+     *
+     * @param  callable(string): void  $emit
+     */
+    public function abort(callable $emit, string $runId, string $message): void
+    {
+        if (! $this->started) {
+            // Nothing has been emitted, so there is no open structure to close.
+            $emit($this->json([
+                'complete' => false,
+                'error' => ['message' => $message, 'runId' => $runId],
+            ]));
+
+            return;
+        }
+
+        if ($this->eventsOpen) {
+            $emit(']');
+            $this->eventsOpen = false;
+        }
+
+        $emit(',"complete":false,"error":'.$this->json([
+            'message' => $message,
+            'runId' => $runId,
+        ]).'}');
     }
 
     /**
@@ -3486,6 +3538,18 @@ final class JsonBundleWriter
 
         return [
             'id' => (string) ($row['id'] ?? ''),
+            // The grouping key, carried on every event now that the artifact is a flat
+            // stream. Derived through the SAME ControlFamilyMap call the coverage
+            // aggregate uses, so the counts and the listing cannot disagree.
+            'controlFamily' => ControlFamilyMap::familyFor(
+                $row['resource_type'] ?? null,
+                (string) $row['action'],
+                ControlFamilyMap::isSoftRemoval(
+                    $row['before_json'] ?? null,
+                    $row['after_json'] ?? null,
+                    $row['procedure'] ?? null,
+                ),
+            ),
             'occurredAt' => $row['created_at'] ?? null,
             'actorId' => $row['actor_id'] ?? null,
             'actorType' => $row['actor_type'] ?? null,
@@ -3565,13 +3629,33 @@ final class ComplianceExportService
     /** @return array<string, mixed> */
     public function coverage(ExportFilters $filters): array
     {
-        $report = $this->coverageReporter->report(
+        return $this->coverageFor(
+            $filters,
             $this->reader->aggregate($filters),
+            $this->rosterReader->roster($filters->tenantType, $filters->tenantId),
+        );
+    }
+
+    /**
+     * The ONLY place the coverage report is assembled.
+     *
+     * Both the preview endpoint and the streamed artifact go through here. An earlier
+     * revision had streamJson() call the reporter directly, so the access-controls
+     * overwrite reached the artifact's families listing but not its coverage block --
+     * the same document then said "count 3, populated" in one section and "count 0,
+     * the source is installed and nothing happened" in the other, under 314.4(c)(1).
+     *
+     * @param  array<int, array<string, mixed>>  $aggregate
+     * @param  array<int, array<string, mixed>>  $roster
+     * @return array<string, mixed>
+     */
+    private function coverageFor(ExportFilters $filters, array $aggregate, array $roster): array
+    {
+        $report = $this->coverageReporter->report(
+            $aggregate,
             null,
             $filters, // so an excluded family reads excluded_by_filter, not "nothing happened"
         );
-
-        $roster = $this->rosterReader->roster($filters->tenantType, $filters->tenantId);
 
         // Keep the preview honest about the one family the aggregate cannot see.
         // BOTH count and state must be overwritten: a count with the untouched
@@ -3600,13 +3684,15 @@ final class ComplianceExportService
         // (bad matter, divergent tenant, already begun), and inside the callback that
         // would surface after the headers are out instead of as a clean 4xx.
         $recorder = new ExportRunRecorder;
+        $writer = new JsonBundleWriter(new RedactionPolicy($includeValues), $recorder);
+
         $run = $recorder->begin($filters, $actorId, $matter, 'json', $includeValues);
 
         $aggregate = $this->reader->aggregate($filters);
-        $coverage = $this->coverageReporter->report($aggregate, null, $filters);
         $roster = $this->rosterReader->roster($filters->tenantType, $filters->tenantId);
-
-        $writer = new JsonBundleWriter(new RedactionPolicy($includeValues), $recorder);
+        // Through coverageFor(), so the artifact's coverage block carries the same
+        // access-controls overwrite the preview does.
+        $coverage = $this->coverageFor($filters, $aggregate, $roster);
 
         $response = new StreamedResponse(function () use (
             $writer, $filters, $coverage, $roster, $aggregate, $recorder, $run
@@ -3620,7 +3706,11 @@ final class ComplianceExportService
                 $writer->write(
                     $emit,
                     $filters,
-                    ['runId' => $run->id, 'generatedAt' => now()->toIso8601String()],
+                    [
+                'runId' => $run->id,
+                'matter' => $matter, // the artifact states its own stated purpose
+                'generatedAt' => now()->toIso8601String(),
+            ],
                     $coverage,
                     $this->rows($filters),
                     $roster,
@@ -3628,16 +3718,21 @@ final class ComplianceExportService
                 );
                 $recorder->finish();
             } catch (Throwable $e) {
-                // Headers are long gone, so the status code cannot change. Terminate
-                // the document with an explicit error key and mark the ledger row
-                // failed -- a truncated artifact must announce itself.
+                // Headers are long gone, so the status code cannot change. Close the
+                // document so it still PARSES and says so about itself: a consumer must
+                // be able to tell "the platform reported a failed extract" from "the
+                // file was corrupted in transit".
                 $recorder->fail();
-                $emit(',"error":'.json_encode([
-                    'message' => 'Export failed before completion; this artifact is incomplete.',
-                    'runId' => $run->id,
-                ], JSON_THROW_ON_ERROR).'}');
+                $writer->abort(
+                    $emit,
+                    $run->id,
+                    'Export failed before completion; this artifact is incomplete.',
+                );
 
                 report($e);
+            } finally {
+                // No-op after a successful finish() -- the recorder is terminal-guarded.
+                $recorder->fail(ExportRunRecorder::STATUS_ABORTED);
             }
         });
 
@@ -3657,10 +3752,13 @@ final class ComplianceExportService
         string $matter,
         bool $includeValues,
     ): StreamedResponse {
+        // Construct the writer BEFORE begin(). Otherwise a failure here (a missing
+        // class, a bad policy) leaves a permanent orphan ledger row at 'running' for
+        // an export that never emitted a byte.
         $recorder = new ExportRunRecorder;
-        $run = $recorder->begin($filters, $actorId, $matter, 'csv', $includeValues);
-
         $writer = new CsvWriter(new RedactionPolicy($includeValues), $recorder);
+
+        $run = $recorder->begin($filters, $actorId, $matter, 'csv', $includeValues);
 
         $response = new StreamedResponse(function () use ($writer, $filters, $recorder): void {
             $emit = static function (string $chunk): void {
