@@ -729,7 +729,12 @@ it('keeps values for each allowlisted non-PII status field', function () {
         $out = $p->apply([$field => 'before'], [$field => 'after']);
 
         expect($out['changed_fields'])->toBe([$field]);
-        expect($out['values'][$field])->toBe(['before' => 'before', 'after' => 'after']);
+        expect($out['values'][$field])->toBe([
+            'before' => 'before',
+            'after' => 'after',
+            'before_absent' => false,
+            'after_absent' => false,
+        ]);
     }
 });
 
@@ -741,8 +746,18 @@ it('makes a termination legible through the allowlist', function () {
         ['is_active' => false, 'status' => 'terminated', 'ssn' => '111-11-1111'],
     );
 
-    expect($out['values']['status'])->toBe(['before' => 'active', 'after' => 'terminated']);
-    expect($out['values']['is_active'])->toBe(['before' => true, 'after' => false]);
+    expect($out['values']['status'])->toBe([
+        'before' => 'active',
+        'after' => 'terminated',
+        'before_absent' => false,
+        'after_absent' => false,
+    ]);
+    expect($out['values']['is_active'])->toBe([
+        'before' => true,
+        'after' => false,
+        'before_absent' => false,
+        'after_absent' => false,
+    ]);
     expect($out['values'])->not->toHaveKey('ssn');
 });
 
@@ -762,7 +777,12 @@ it('unlocks every changed value when the values permission is held', function ()
         ['salary' => '60000'],
     );
 
-    expect($out['values']['salary'])->toBe(['before' => '50000', 'after' => '60000']);
+    expect($out['values']['salary'])->toBe([
+        'before' => '50000',
+        'after' => '60000',
+        'before_absent' => false,
+        'after_absent' => false,
+    ]);
 });
 
 it('treats a create as every field changed and a delete as every field removed', function () {
@@ -939,8 +959,16 @@ it('distinguishes an absent key from a stored null', function () {
 it('keeps a numeric field name as a string key in values', function () {
     $out = (new RedactionPolicy(true))->apply(['0' => 'v'], ['0' => 'w']);
 
-    expect(array_keys($out['values']))->toBe(['0']);
+    // PHP canonicalises an integer-like array key back to int on assignment, so the
+    // (string) cast cannot survive in the key ITSELF -- array_keys() reports int 0.
+    // What must hold, and what consumers depend on, is that the values entry is
+    // addressable by exactly the name reported in changed_fields, and that the two
+    // key sets agree. NOTE for Tasks 7/8: a values map keyed only by a numeric name
+    // json_encodes as a JSON ARRAY, not an object.
     expect($out['changed_fields'])->toBe(['0']);
+    expect(array_map(strval(...), array_keys($out['values'])))->toBe($out['changed_fields']);
+    expect($out['values']['0']['before'])->toBe('v');
+    expect($out['values']['0']['after'])->toBe('w');
 });
 ```
 
