@@ -2762,6 +2762,80 @@ it('dispatches a feed event so a bulk extract is not invisible to other admins',
     });
 });
 
+it('ignores fail() after a successful finish, so a finally block cannot invert it', function () {
+    // The natural disconnect handler is try { ...; finish(); } finally { fail(ABORTED); }.
+    // Without a terminal guard that marks EVERY successful export aborted, with the
+    // correct digest still attached — chain of custody inverted.
+    Event::fake([FeedEventRequested::class]);
+    $r = new ExportRunRecorder;
+    $run = $r->begin(recorderFilters(), pluginTestActorId(), 'matter', 'json', false);
+
+    $r->hash('bytes');
+    $r->countRow();
+    $r->finish();
+    $r->fail(ExportRunRecorder::STATUS_ABORTED);
+
+    $run->refresh();
+    expect($run->status)->toBe(ExportRunRecorder::STATUS_COMPLETED);
+    expect($run->sha256)->toBe(hash('sha256', 'bytes'));
+    expect($r->isFinished())->toBeTrue();
+});
+
+it('does not resurrect a failed run as certified', function () {
+    $r = new ExportRunRecorder;
+    $run = $r->begin(recorderFilters(), pluginTestActorId(), 'matter', 'json', false);
+
+    $r->fail();
+    $r->finish();
+
+    expect($run->refresh()->status)->toBe(ExportRunRecorder::STATUS_FAILED);
+    expect($run->sha256)->toBeNull();
+});
+
+it('does not throw when finish is called twice', function () {
+    // A second hash_final() on a finalised context is a TypeError -- thrown after the
+    // headers have gone out, inside the streamed response.
+    Event::fake([FeedEventRequested::class]);
+    $r = new ExportRunRecorder;
+    $r->begin(recorderFilters(), pluginTestActorId(), 'matter', 'json', false);
+    $r->finish();
+
+    expect(fn () => $r->finish())->not->toThrow(Throwable::class);
+    Event::assertDispatchedTimes(FeedEventRequested::class, 1);
+});
+
+it('requires a stated purpose before any byte streams', function () {
+    $r = new ExportRunRecorder;
+
+    foreach (['', '   ', str_repeat('x', 256)] as $bad) {
+        expect(fn () => $r->begin(recorderFilters(), pluginTestActorId(), $bad, 'json', false))
+            ->toThrow(InvalidArgumentException::class);
+    }
+
+    expect(ExportRun::query()->count())->toBe(0);
+});
+
+it('refuses to record an export scoped to a tenant other than the active one', function () {
+    // The tenant columns are stamped from the ambient context and are deliberately
+    // not fillable, and ExportFilters::toArray() omits tenant identity -- so a
+    // divergent scope would file the evidence under the wrong tenant with the real
+    // one unrecoverable from the record.
+    $other = new ExportFilters(
+        'rooftop', '99999999-9999-9999-9999-999999999999',
+        Carbon::parse('2026-01-01'), Carbon::parse('2026-12-31'),
+    );
+
+    expect(fn () => (new ExportRunRecorder)->begin($other, pluginTestActorId(), 'm', 'json', false))
+        ->toThrow(InvalidArgumentException::class);
+});
+
+it('refuses to hash bytes outside an open run', function () {
+    $r = new ExportRunRecorder;
+
+    expect(fn () => $r->hash('bytes'))->toThrow(LogicException::class);
+    expect(fn () => $r->countRow())->toThrow(LogicException::class);
+});
+
 it('leaves an aborted run recorded rather than vanishing', function () {
     $r = new ExportRunRecorder;
     $run = $r->begin(recorderFilters(), 'actor-1', 'matter', 'json', false);
@@ -2799,6 +2873,9 @@ namespace Vctrs\Plugins\VbComplianceExport\Compliance;
 
 use App\Events\FeedEventRequested;
 use App\Support\TenantContext;
+use Illuminate\Support\Facades\DB;
+use InvalidArgumentException;
+use LogicException;
 use Vctrs\Plugins\VbComplianceExport\Models\ExportRun;
 
 /**
@@ -2828,6 +2905,17 @@ final class ExportRunRecorder
 
     private int $rowCount = 0;
 
+    /**
+     * Set by finish() or fail(). Both are no-ops afterwards.
+     *
+     * This exists because the natural way for a streaming caller to guarantee a
+     * disconnect is recorded is `try { ...; finish(); } finally { fail(ABORTED); }` --
+     * and without a terminal guard that overwrites the status of EVERY SUCCESSFUL
+     * export to 'aborted' while leaving the correct digest attached. The ledger would
+     * then claim every extract was abandoned. Chain of custody inverted.
+     */
+    private bool $terminal = false;
+
     public function begin(
         ExportFilters $filters,
         string $actorId,
@@ -2835,6 +2923,37 @@ final class ExportRunRecorder
         string $format,
         bool $valuesIncluded,
     ): ExportRun {
+        if ($this->run !== null) {
+            throw new LogicException('This recorder has already begun a run.');
+        }
+
+        // The stated purpose is the point of the record. `matter` is a NOT NULL
+        // varchar, which '' and '   ' both satisfy, so without this a chain-of-custody
+        // row could be filed with no stated purpose at all -- and the feed summary
+        // would read: run for "   ". Rejected BEFORE any byte streams.
+        $matter = trim($matter);
+        if ($matter === '') {
+            throw new InvalidArgumentException('A matter or purpose label is required.');
+        }
+        if (mb_strlen($matter) > 255) {
+            throw new InvalidArgumentException('The matter label must be 255 characters or fewer.');
+        }
+
+        // The ledger row's tenant columns are stamped by BelongsToTenant from the
+        // AMBIENT context -- they are deliberately not fillable, because a forgeable
+        // tenant column on an audit record is worse than an inconvenient one. So the
+        // scope being exported must match the context we are running in, or the
+        // evidence files under the wrong tenant behind the wrong RLS policy. And
+        // ExportFilters::toArray() omits tenant identity by design, so on a divergent
+        // path the tenant actually exported would be UNRECOVERABLE from the record.
+        $ctx = app(TenantContext::class);
+        if ($filters->tenantType !== $ctx->activeTenantType()
+            || $filters->tenantId !== $ctx->activeTenantId()) {
+            throw new InvalidArgumentException(
+                'Refusing to record an export whose scope is not the active tenant.',
+            );
+        }
+
         $this->hashContext = hash_init('sha256');
         $this->rowCount = 0;
 
@@ -2856,29 +2975,51 @@ final class ExportRunRecorder
 
     public function hash(string $chunk): void
     {
-        if ($this->hashContext !== null) {
-            hash_update($this->hashContext, $chunk);
+        // Loudly, not silently: bytes hashed outside an open run would never enter the
+        // digest, and a stored digest that does not cover what the client received is
+        // the one failure this record cannot survive.
+        if ($this->hashContext === null) {
+            throw new LogicException('Cannot hash bytes outside an open run.');
         }
+
+        hash_update($this->hashContext, $chunk);
     }
 
     public function countRow(): void
     {
+        if ($this->hashContext === null) {
+            throw new LogicException('Cannot count a row outside an open run.');
+        }
+
         $this->rowCount++;
     }
 
     public function finish(): void
     {
-        if ($this->run === null || $this->hashContext === null) {
+        if ($this->terminal || $this->run === null || $this->hashContext === null) {
             return;
         }
 
-        $this->run->update([
-            'row_count' => $this->rowCount,
-            'sha256' => hash_final($this->hashContext),
-            'status' => self::STATUS_COMPLETED,
-        ]);
+        $this->terminal = true;
+        $digest = hash_final($this->hashContext);
+        // Finalised contexts cannot be reused; nulling it turns a second finish() into
+        // a no-op instead of a TypeError thrown after the headers have gone out.
+        $this->hashContext = null;
 
-        $this->announce();
+        // One transaction so the row and its outbox entry commit together. The
+        // OutboxDispatcher writes the feed event inside the caller's transaction by
+        // contract; without one, a crash between the two leaves a certified extract
+        // with no visibility entry. This runs after the last byte, so it holds no
+        // transaction open across the stream.
+        DB::transaction(function () use ($digest): void {
+            $this->run->update([
+                'row_count' => $this->rowCount,
+                'sha256' => $digest,
+                'status' => self::STATUS_COMPLETED,
+            ]);
+
+            $this->announce();
+        });
     }
 
     /**
@@ -2888,10 +3029,26 @@ final class ExportRunRecorder
      */
     public function fail(string $status = self::STATUS_FAILED): void
     {
-        $this->run?->update([
+        // No-op once terminal. A streaming caller records a disconnect with
+        // `try { ...; finish(); } finally { fail(ABORTED); }`, and without this guard
+        // that marks every SUCCESSFUL export aborted.
+        if ($this->terminal || $this->run === null) {
+            return;
+        }
+
+        $this->terminal = true;
+        $this->hashContext = null;
+
+        $this->run->update([
             'row_count' => $this->rowCount,
             'status' => $status,
         ]);
+    }
+
+    /** Has this run already reached a terminal state? */
+    public function isFinished(): bool
+    {
+        return $this->terminal;
     }
 
     public function run(): ?ExportRun
