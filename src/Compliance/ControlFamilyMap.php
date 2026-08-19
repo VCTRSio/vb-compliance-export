@@ -22,7 +22,8 @@ namespace Vctrs\Plugins\VbComplianceExport\Compliance;
 final class ControlFamilyMap
 {
     public const CHANGE_MANAGEMENT = 'change_management';
-    public const DISPOSAL_RETENTION = 'disposal_retention';
+    public const SECURE_DISPOSAL = 'secure_disposal';
+    public const RECORD_REMOVAL = 'record_removal';
     public const SENSITIVE_DATA_ACCESS = 'sensitive_data_access';
     public const PERSONNEL_TRAINING = 'personnel_training';
     public const SERVICE_PROVIDER_OVERSIGHT = 'service_provider_oversight';
@@ -54,8 +55,12 @@ final class ControlFamilyMap
             'label' => 'Change management',
             'citation' => '§314.4(c)(7)',
         ],
-        self::DISPOSAL_RETENTION => [
-            'label' => 'Disposal and retention',
+        self::SECURE_DISPOSAL => [
+            'label' => 'Secure disposal',
+            'citation' => '§314.4(c)(6)',
+        ],
+        self::RECORD_REMOVAL => [
+            'label' => 'Record removal (retained)',
             'citation' => '§314.4(c)(6)',
         ],
         self::ACTIVITY_MONITORING => [
@@ -71,7 +76,11 @@ final class ControlFamilyMap
             'citation' => '§314.4(c)(1)',
         ],
         self::PERSONNEL_TRAINING => [
-            'label' => 'Personnel and security awareness training',
+            // Deliberately NOT "security awareness training": StaffHubTrainingRecord's
+            // training_type enum is onboarding/oem_cert/compliance/product/safety/custom,
+            // mostly not infosec training, and this map has no field-level granularity
+            // to filter. Claiming security awareness would overclaim to a regulator.
+            'label' => 'Personnel and training',
             'citation' => '§314.4(e)',
         ],
         self::SERVICE_PROVIDER_OVERSIGHT => [
@@ -85,24 +94,45 @@ final class ControlFamilyMap
     ];
 
     /**
+     * The complete set of action values the platform actually emits, established by
+     * enumerating every audit writer in core and all external plugins at f7ad1f7.
+     * Anything outside this set is a genuinely unrecognised verb.
+     *
+     * @var array<int, string>
+     */
+    private const KNOWN_ACTIONS = ['create', 'update', 'delete', 'read', 'training.record'];
+
+    /**
      * Resolve the control family for one audit event.
      *
-     * A delete always resolves to disposal, even on an override table: the disposal
-     * question a regulator asks is "what was destroyed and by whom", regardless of
-     * which domain owned the record.
+     * A removal always beats the table override, on the same logic for both kinds: the
+     * question a regulator asks is "what was removed and by whom", regardless of which
+     * domain owned the record.
+     *
+     * $isSoftRemoval must be computed by the caller via isSoftRemoval() -- it needs the
+     * before/after payloads, which this function deliberately does not take.
      */
-    public static function familyFor(?string $resourceType, string $action): string
-    {
+    public static function familyFor(
+        ?string $resourceType,
+        string $action,
+        bool $isSoftRemoval = false,
+    ): string {
         if ($action === 'delete') {
-            return self::DISPOSAL_RETENTION;
+            return self::SECURE_DISPOSAL;
         }
 
         if ($action === 'read') {
             return self::SENSITIVE_DATA_ACCESS;
         }
 
-        if ($action !== 'create' && $action !== 'update') {
+        if (! in_array($action, self::KNOWN_ACTIONS, true)) {
             return self::UNCLASSIFIED;
+        }
+
+        // Checked before the override so a withdrawn vendor credential reads as a
+        // removal rather than as routine service-provider oversight.
+        if ($isSoftRemoval) {
+            return self::RECORD_REMOVAL;
         }
 
         if ($resourceType !== null && isset(self::TABLE_OVERRIDES[$resourceType])) {
@@ -110,6 +140,42 @@ final class ControlFamilyMap
         }
 
         return self::CHANGE_MANAGEMENT;
+    }
+
+    /**
+     * Did this event withdraw a record from service without destroying it?
+     *
+     * AdminManageable::softDeleteWithReason() is `update(['deleted_at' => now(), ...])`,
+     * so the platform's PRIMARY removal mechanism audits as action='update' and is
+     * otherwise indistinguishable from an ordinary edit.
+     *
+     * Detection is by STATE TRANSITION first, procedure tag second. The admin
+     * controllers do tag `<prefix>.admin.softDelete`, but VaultApiController:542 and
+     * vb-oem-cert CertificationController:298 call softDeleteWithReason() untagged --
+     * a procedure-only rule would silently miss vault document removals and OEM
+     * certification revocations, which is exactly the kind of quiet undercount this
+     * plugin exists to avoid.
+     *
+     * Direction matters: restoreSoftDeleted() clears deleted_at, and a restore is not
+     * a removal.
+     *
+     * @param  array<string, mixed>|null  $before
+     * @param  array<string, mixed>|null  $after
+     */
+    public static function isSoftRemoval(?array $before, ?array $after, ?string $procedure): bool
+    {
+        if ($procedure !== null && str_ends_with($procedure, '.admin.softDelete')) {
+            return true;
+        }
+
+        if ($after === null) {
+            return false; // a hard delete, handled as secure disposal
+        }
+
+        $wasRemoved = ($before['deleted_at'] ?? null) !== null;
+        $isRemoved = ($after['deleted_at'] ?? null) !== null;
+
+        return ! $wasRemoved && $isRemoved;
     }
 
     /**

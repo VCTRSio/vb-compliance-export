@@ -4,13 +4,54 @@ declare(strict_types=1);
 
 use Vctrs\Plugins\VbComplianceExport\Compliance\ControlFamilyMap as M;
 
+require_once __DIR__.'/../bootstrap.php';
+
 it('routes record mutations to change management', function () {
     expect(M::familyFor('inventory_vehicles', 'create'))->toBe(M::CHANGE_MANAGEMENT);
     expect(M::familyFor('context_records', 'update'))->toBe(M::CHANGE_MANAGEMENT);
 });
 
-it('routes deletes to disposal and retention', function () {
-    expect(M::familyFor('inventory_vehicles', 'delete'))->toBe(M::DISPOSAL_RETENTION);
+it('routes hard deletes to secure disposal', function () {
+    expect(M::familyFor('inventory_vehicles', 'delete'))->toBe(M::SECURE_DISPOSAL);
+});
+
+it('routes a soft removal to record removal, not change management', function () {
+    // AdminManageable::softDeleteWithReason() is an update() that sets deleted_at, so
+    // the platform's PRIMARY removal mechanism audits as action='update'. Filing those
+    // as change management understates record removal to a regulator.
+    expect(M::familyFor('vault_documents', 'update', true))->toBe(M::RECORD_REMOVAL);
+    expect(M::familyFor('inventory_vehicles', 'update', false))->toBe(M::CHANGE_MANAGEMENT);
+});
+
+it('detects a soft removal from a deleted_at transition even when untagged', function () {
+    // VaultApiController:542 and vb-oem-cert CertificationController:298 call
+    // softDeleteWithReason() WITHOUT tagging a procedure, so a procedure-only rule
+    // would silently miss vault removals and certification revocations.
+    expect(M::isSoftRemoval(['deleted_at' => null], ['deleted_at' => '2026-08-19 10:00:00'], null))
+        ->toBeTrue();
+    expect(M::isSoftRemoval(['deleted_at' => null], ['deleted_at' => null], 'vault.admin.softDelete'))
+        ->toBeTrue();
+});
+
+it('does not treat a restore as a removal', function () {
+    // restoreSoftDeleted() clears deleted_at. Direction matters.
+    expect(M::isSoftRemoval(['deleted_at' => '2026-08-19 10:00:00'], ['deleted_at' => null], null))
+        ->toBeFalse();
+});
+
+it('does not treat an ordinary edit as a removal', function () {
+    expect(M::isSoftRemoval(['price' => 1], ['price' => 2], 'update'))->toBeFalse();
+    expect(M::isSoftRemoval(null, ['price' => 1], null))->toBeFalse();
+});
+
+it('files training completions under personnel and training, never unclassified', function () {
+    // TrainingRecordController:63-72 writes action='training.record'. It is the ONLY
+    // audit row a training record produces: StaffHubTrainingRecord is not in
+    // AuditableRegistry and not allowlisted, so no observer row exists either.
+    expect(M::familyFor('staff_hub_training_records', 'training.record'))
+        ->toBe(M::PERSONNEL_TRAINING);
+    expect(M::familyFor('staff_hub_training_records', 'training.record'))
+        ->not->toBe(M::UNCLASSIFIED);
 });
 
 it('routes reads to sensitive-data access, not change management', function () {
@@ -31,8 +72,46 @@ it('maps the verified personnel and vendor override tables', function () {
     }
 });
 
-it('still routes a delete on an override table to disposal', function () {
-    expect(M::familyFor('vendor_credentials', 'delete'))->toBe(M::DISPOSAL_RETENTION);
+it('still routes a delete on an override table to secure disposal', function () {
+    expect(M::familyFor('vendor_credentials', 'delete'))->toBe(M::SECURE_DISPOSAL);
+});
+
+it('still routes a soft removal on an override table to record removal', function () {
+    expect(M::familyFor('vendor_credentials', 'update', true))->toBe(M::RECORD_REMOVAL);
+});
+
+it('pins the exact citation for every family', function () {
+    // These strings are legal citations in a regulator-facing document. Asserting only
+    // that they are non-empty would let a mis-citation ship green.
+    expect(M::citation(M::CHANGE_MANAGEMENT))->toBe('§314.4(c)(7)');
+    expect(M::citation(M::SECURE_DISPOSAL))->toBe('§314.4(c)(6)');
+    expect(M::citation(M::RECORD_REMOVAL))->toBe('§314.4(c)(6)');
+    expect(M::citation(M::ACTIVITY_MONITORING))->toBe('§314.4(c)(8)');
+    expect(M::citation(M::SENSITIVE_DATA_ACCESS))->toBe('§314.4(c)(8)');
+    expect(M::citation(M::ACCESS_CONTROLS))->toBe('§314.4(c)(1)');
+    expect(M::citation(M::PERSONNEL_TRAINING))->toBe('§314.4(e)');
+    expect(M::citation(M::SERVICE_PROVIDER_OVERSIGHT))->toBe('§314.4(f)');
+    expect(M::citation(M::UNCLASSIFIED))->toBe('unmapped');
+});
+
+it('does not label the personnel family as security-awareness training', function () {
+    // The training_type enum is onboarding/oem_cert/compliance/product/safety/custom --
+    // mostly not infosec training, so claiming security awareness would overclaim.
+    expect(M::label(M::PERSONNEL_TRAINING))->toBe('Personnel and training');
+});
+
+it('exposes the override tables Task 5 needs for coverage state', function () {
+    expect(M::overrideTables(M::PERSONNEL_TRAINING))->toEqualCanonicalizing([
+        'staff_hub_training_records', 'training_modules',
+        'oem_cert_staff_certifications', 'oem_cert_requirements',
+    ]);
+    expect(M::overrideTables(M::SERVICE_PROVIDER_OVERSIGHT))->toEqualCanonicalizing([
+        'vendor_profiles', 'vendor_documents', 'vendor_credentials', 'vendor_onboarding',
+    ]);
+    // Action-derived families have no override tables; Task 5 relies on this to decide
+    // that their source is always installed.
+    expect(M::overrideTables(M::CHANGE_MANAGEMENT))->toBe([]);
+    expect(M::overrideTables(M::SECURE_DISPOSAL))->toBe([]);
 });
 
 it('sends an unrecognised action verb to unclassified, never dropping it', function () {
