@@ -28,13 +28,15 @@ marketplace submission; each of those requires explicit owner approval. See
   four-field non-PII value allowlist (`is_active`, `status`, `role_key`, `deleted_at`) gated
   to short scalars. `disclosureLevel()` reports the true disclosure level, because a bare
   `values_included: false` understates an export that still emits the allowlist.
-- **`AuditEventReader`** — keyset-paginated, tenant-scoped generator over the audit log; the
-  **sole** importer of `App\Models\AuditEvent`. Null-tenant platform rows are structurally
-  excluded and asserted by test.
+- **`AuditEventReader`** — keyset-paginated, tenant-scoped generator over the audit log, the
+  per-family/per-actor aggregate, and `facets()` for the filter UI, built from an unfiltered
+  base so the selects cannot ratchet. The **sole** importer of `App\Models\AuditEvent`.
+  Null-tenant platform rows are structurally excluded and asserted by test.
 - **`MembershipRosterReader`** — access-control roster snapshot; the **sole** importer of
   `App\Models\Membership`.
 - **`ExportFilters`** — validated filter object (range, actors, actions, resource types,
-  families) with `facets()` built from an unfiltered base so the filter UI cannot ratchet.
+  families), with `withoutListFilters()` supplying the unfiltered base the facets are built
+  from.
 - **`ExportRunRecorder`** + `vb_compliance_export_runs` ledger table — chain-of-custody row per
   export with required `matter`, running SHA-256, row count and terminal status; fail-closed
   FORCE-RLS with `OWNER TO postgres` and a guarded `app_user` grant.

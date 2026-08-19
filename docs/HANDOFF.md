@@ -10,21 +10,27 @@ SDD ledger, and this document.
   touches shipped pre-rc, so it is releasable against rc3.
 - Design spec: `docs/superpowers/specs/2026-08-17-compliance-export-design.md`
 - Plan: `docs/superpowers/plans/2026-08-17-compliance-export.md`
-- Per-task ledger: `.superpowers/sdd/progress.md` (local scratch, gitignored)
+- Per-task ledger: `.superpowers/sdd/progress.md`, plus a brief, a report and a review diff per
+  task. **`.superpowers/` is gitignored — none of it travels with this branch.** It is local
+  scratch on one machine and will not survive a clone, a fresh checkout or this workstation.
+  **This document and `README.md` are the entire written record that ships**, which is why §7
+  below is exhaustive rather than curated: anything not written down here is lost at handover.
 - Behaviour contract for a reader: `README.md` — it is the operative document, not marketing.
+  Where the two disagree, the code is right and both should be fixed.
 
 ---
 
 ## 1. Gate results (re-run for this handoff, not copied)
 
-Run 2026-08-19 on this machine, after the one behavioural-adjacent change in Task 12
-(a new test assertion — see §5).
+Re-run 2026-08-19 on this machine, after the final-review code fixes (`cfdbf1f`) and again
+after the documentation corrections that follow them. No code, test or config changed in the
+documentation pass, and the numbers are identical across both runs.
 
 | Gate | Command | Result |
 |---|---|---|
-| Pest, whole suite | `bash scripts/test-in-app.sh` | **154 passed, 550 assertions**, 23.94s, exit 0 |
+| Pest, whole suite | `bash scripts/test-in-app.sh` | **155 passed, 555 assertions**, 23.16s, exit 0 |
 | Plugin lint | `php tools/plugin-lint.php` | **clean — no violations**, exit 0 |
-| Vitest | `npm run test` | **24 passed** (1 file), 1.47s |
+| Vitest | `npm run test` | **24 passed** (1 file), 1.52s |
 | Build | `npm run build` | **clean** — 55 modules, `dist/entry.js` 92.24 kB (gzip 27.68 kB) |
 
 The Pest run included `SignedInstallBootTest` and `SigningByteCompatTest`. Harness output
@@ -35,8 +41,9 @@ confirmed the pin on this run:
    @ f7ad1f781ddae1550d39bdbcd7e9cc81f3410aeb (CORE_REF=f7ad1f7)
 ```
 
-Assertion count moved 548 → 550 because of the new `manifest.ui.entry` assertion added in
-Task 12 (§5). Test count is unchanged at 154.
+History of the counts, so a future drift is legible: 154 / 548 through Task 11; 154 / 550 after
+Task 12 added the `manifest.ui.entry` assertion (§5); 155 / 555 after the final-review fixes
+added a soft-removal-refusal case and CSV BOM coverage.
 
 ## 2. Core firewall proof
 
@@ -142,21 +149,21 @@ exactly that, which is why the (c)(8) caveat is emitted verbatim rather than par
 
 | Unit | File | What it does | Notes worth carrying |
 |---|---|---|---|
-| Ledger table | `database/migrations/2026_08_17_000001_…` | `vb_compliance_export_runs` with fail-closed FORCE-RLS applied unconditionally outside the `hasTable` guard | All six RLS elements mutation-proved live |
+| Ledger table | `database/migrations/2026_08_17_000001_…` | `vb_compliance_export_runs` with fail-closed FORCE-RLS applied unconditionally outside the `hasTable` guard | **Five** of the six RLS elements mutation-proved live; the `app_user` grant is covered by a source assertion instead — see §7 |
 | `ExportRun` | `src/Models/ExportRun.php` | Ledger model, `extends PluginModel` | `$fillable` deliberately excludes the tenant columns |
-| `ControlFamilyMap` | `src/Compliance/` | Nine families; action-derived default + table overrides | Reviewed domain content. `training.record` is a recognised verb; soft removal split from disposal |
+| `ControlFamilyMap` | `src/Compliance/` | Nine families; action-derived default + table overrides | Reviewed domain content. `training.record` is a recognised verb; soft removal split from disposal; `isSoftRemoval()` reads the procedure tag as a hint the payload state can overrule; partner-hub's three tables map to §314.4(f) |
 | `RedactionPolicy` | `src/Compliance/` | Fail-closed field-name redaction, 4-field non-PII allowlist, `disclosureLevel()` | `canonical()` reduction handles every Eloquent cast flavour; `looksStructured()` gates on shape |
-| `ExportFilters` | `src/Compliance/` | Validated filter value object + `facets()` | Range bounds bind `'Y-m-d H:i:s.u'`; guards inverted ranges, non-string list elements, unknown families |
-| `AuditEventReader` | `src/Compliance/` | Keyset-paginated tenant-scoped generator | **Sole importer of `App\Models\AuditEvent`.** Null-tenant rows structurally excluded, asserted by test |
+| `ExportFilters` | `src/Compliance/` | Validated filter value object; `withoutListFilters()` for the facet base | Range bounds bind `'Y-m-d H:i:s.u'`; guards inverted ranges, non-string list elements, unknown families |
+| `AuditEventReader` | `src/Compliance/` | Keyset-paginated tenant-scoped generator, the aggregate, **and `facets()`** (not `ExportFilters`, which only supplies the unfiltered base) | **Sole importer of `App\Models\AuditEvent`.** Null-tenant rows structurally excluded, asserted by test |
 | `MembershipRosterReader` | `src/Compliance/` | Access-control roster snapshot | **Sole importer of `App\Models\Membership`** |
 | `CoverageReporter` | `src/Compliance/` | Four-state per-family coverage, 10 not-evidenceable subsections, 5 platform gaps, per-family caveats | Takes the active `ExportFilters` so an excluded family is never reported as absent |
 | `ExportRunRecorder` | `src/Compliance/` | `begin`/`hash`/`countRow`/`finish`/`fail` | Terminal guard on `fail()`; `matter` validated; asserts the ambient tenant |
-| `JsonBundleWriter` | `src/Compliance/` | The artifact of record, truly streamed | Flat memory (18.5 KB at 100 and at 10,000 rows); `abort()` closes a parseable `"complete": false` document behind a `$closed` guard |
-| `CsvWriter` | `src/Compliance/` | Supplementary flat listing, events only | Explicit empty `fputcsv` escape; `#ERROR` terminator |
+| `JsonBundleWriter` | `src/Compliance/` | The artifact of record, truly streamed: header → coverage → **flat** `events` array (`controlFamily` on each event) → `accessControlRoster` → `activitySummary` → `complete`. **Events are not nested per family** | Flat memory (18.5 KB at 100 and at 10,000 rows); `abort()` closes a parseable `"complete": false` document behind a `$closed` guard; `occurredAt` keeps microseconds |
+| `CsvWriter` | `src/Compliance/` | Supplementary flat listing, events only | Leading UTF-8 BOM (hashed); explicit empty `fputcsv` escape; `#ERROR` terminator |
 | `ComplianceExportService` | `src/Compliance/` | Orchestration; normalises models to arrays | Writers constructed before `begin()`; one private `coverageFor()` shared by both formats |
-| HTTP | `src/Http/Controllers/`, `src/routes.php` | 5 routes under `api/v1/vb-compliance-export` | Every faulting query runs ahead of `begin()`; `values=1` checked in the controller |
+| HTTP | `src/Http/Controllers/`, `src/routes.php` | 5 routes under `api/v1/vb-compliance-export` | Every faulting query runs ahead of `begin()`; `values=1` checked in the controller; `/runs` returns `total` + `hasMore` beside the newest 50 |
 | UI | `ui/entry.tsx` → `dist/entry.js` | One page: filters, required matter, live coverage panel, gated values checkbox, two anchors, run history | Stale out-of-range selections stay visible and labelled |
-| Proof suites | `tests/` | Signed install + boot, signing byte-compat, RLS isolation, per-unit feature tests | RLS suite mutation-tested all six elements; UI suite mutation-tested six ways |
+| Proof suites | `tests/` | Signed install + boot, signing byte-compat, RLS isolation, per-unit feature tests | RLS suite mutation-tested five of the six elements (see §7 on the grant); UI suite mutation-tested six ways. **Nothing has ever been exercised in a live browser** — see §7 |
 
 ### Task 12's one code change
 
@@ -184,14 +191,24 @@ platform's.
 | `CoverageReporter` | Exclusion read as absence — a filtered-out family reported "source installed, nothing happened". The source probe asked "which tables route to this family" instead of "what source feeds it". |
 | `ExportRunRecorder` | `fail()` had no terminal guard, so the only shape that can set `aborted` (`try { finish(); } finally { fail(ABORTED); }`) would have marked **every successful export aborted** with the correct digest attached. Also: the ledger filed under the ambient tenant rather than the export's. |
 | `JsonBundleWriter` | `write()` drained the whole iterable before the first byte — any throw from the row generator produced a 132-byte unparseable non-document, and memory was O(total rows) despite the docblock. Owner approved reshaping the artifact to a flat events array to fix it. |
-| `CsvWriter` | `fputcsv` with PHP's default proprietary escape emits `x,"ends\",z` for a value ending in a backslash; conforming readers parse 2 columns instead of 3, silently corrupting the grid while the file still opens. Also raised a PHP 8.4 deprecation per line that `display_errors` would echo into the artifact **and its digest**. |
+| `CsvWriter` | `fputcsv` with PHP's default proprietary escape corrupts values. **The reason first recorded here was wrong and is corrected:** a *trailing* backslash (`x,"ends\",z`) round-trips fine in conforming readers and mis-parses only under PHP's own default-escape `fgetcsv`. The real corruption is a **backslash-quote pair** — `a\"b` emits as `x,"a\"b",z` with the inner quote left unescaped instead of doubled, so Excel, LibreOffice and Python's `csv` read the **wrong value** out of that cell while the file opens perfectly. Fixed with an explicit empty `$escape`. Do not re-test with `fgetcsv` defaults and revert it. Also raised a PHP 8.4 deprecation per line that `display_errors` would echo into the artifact **and its digest**. |
+| `ControlFamilyMap` (M13, final review) | `isSoftRemoval()` trusted the `.admin.softDelete` procedure tag over the payload state. `AuditContext::$procedure` is a process-static that `AuditObserver` abandons on its early returns, so a stale tag consumed by the next audited write filed a `create` as a §314.4(c)(6) record removal whose own value cell read `deleted_at: (null) -> (null)`. **Reproduced end-to-end.** The state now overrules the tag; a tagged event whose payload carries no `deleted_at` key still stands as a removal. |
+| `CoverageReporter` (final review) | Six emitted statements were false or overstated against core `f7ad1f7`: §314.4(f) told a **default** host "source not installed" while partner-hub's audited vendor-relationship tables sat under change management; "no data-map registry exists" (two partial catalogues do); "no other read access is logged anywhere" (inventory-hub keeps a bulk-export log outside the audit log); activity monitoring "covers record mutations across audited resources" (the feed and gamification ledger suppress their own rows); the retention gap named only purges (timeline auto-archive and the context-hub scheduler also mutate audited tables with no audit row); and "training records are audited ON CREATION ONLY" was true of staff-hub only. |
 | `ExportsController` | A non-uuid `actorId` raised SQLSTATE 22P02 *after* `begin()` had run, leaving a permanent orphan `running` chain-of-custody row for an export that emitted nothing. A NUL in `matter` survived `trim()`, streamed a full artifact, made `finish()` throw — so the delivered document asserted `"complete": true` with **no digest**, while PDO truncated the bound parameter so the ledger's purpose differed from the header's. |
 | `tools/plugin-lint.php` | Had been exiting 1 since Task 4 (it forbids all `App\Models\*` imports), so CI was red for four tasks because the standing gate did not include the linter CI runs. Fixed with a **per-file allowlist**, which is what makes the sole-importer contract mechanically enforced rather than grep-enforced. `plugin-lint` is now part of the standing gate. |
 | `scripts/test-in-app.sh` | `docker compose run` was missing `--no-deps`, which recreates the shared postgres service, dangles a network endpoint, and downs the stack for every other session. |
 
 ## 7. Deferred items and known limitations
 
-Nothing here is a blocker; all of it is what the next person needs to know.
+**Read this section as the deliverable it is.** The SDD ledger under `.superpowers/` —
+`progress.md`, every per-task brief and report, every review diff — is **gitignored and does
+not travel with this branch**. Nothing in it reaches whoever picks this up next. This document
+and `README.md` are the only record that ships, so anything omitted here is lost permanently at
+handover. When you close an item, close it *here*.
+
+Most of what follows is a known limit rather than an obstacle to release, and the one item that
+was a genuine blocker (M13) reproduced end-to-end and is now fixed — but the list below is not
+pre-filtered for you. Judge each on its own.
 
 ### Deferred by scope (owner-approved YAGNI, v1)
 
@@ -205,26 +222,72 @@ table.
 2. Add an authentication trail (login success/failure). The largest single Safeguards gap.
 3. Audit the `customers` table, or add a deliberate PII-access log. The Safeguards Rule's own
    subject matter is currently uninstrumented.
-4. Expose an `AuditDirectory` read seam so `AuditEventReader` can drop its direct core-model
+4. **Log customer-PII reads.** `App\Support\CustomerDirectory` returns `email` / `phone` only
+   when the caller has asserted `customer.pii.view.rooftop` — the read is permission-gated but
+   writes **no audit row**, while the structurally identical employee-PII read in staff-hub
+   *does* (`staff-hub.viewEmployeePII`). So §314.4(c)(8) can evidence one PII read and not the
+   other, on the very data the Safeguards Rule is about. Smaller than item 3 and worth doing
+   with it.
+5. Expose an `AuditDirectory` read seam so `AuditEventReader` can drop its direct core-model
    import — a one-file change, by construction.
 
 ### Product / behaviour limits
 
-- **The digest is not in the artifact.** It is computed over the streaming bytes and lands on
-  the ledger row. Verification means hashing the file and comparing against `/runs`.
+- **The digest is not in the artifact, and not in any header.** It is computed over the
+  streaming bytes and lands on the ledger row. Verification means hashing the file and
+  comparing against `/runs`. Note the run-history table renders only the first 12 characters
+  (full value in the cell's `title`), so compare against `/runs`, not the screen.
+- **`X-Compliance-Export-Run` is emitted on both stream routes and consumed by nothing.** It
+  carries the run **id**, not the digest. The UI downloads through plain `<a href>` anchors and
+  cannot read it, and no other client exists. It is a hook for a future consumer, not a working
+  part of the verification path — do not describe it as one.
 - **`/runs` is hard-capped at 50 with no pagination**, and it is the one endpoint a regulator
-  would page through. (Task 9.)
+  would page through. It now returns `total` and `hasMore` so a caller can at least *tell* the
+  chain is partial — but **the UI ignores both fields**; it reads only `runs`, so the browser
+  still gives no partial-chain signal. Surfacing them is a small UI follow-up. (Task 9.)
+- **`/filters` and `/coverage` are gated on `exports.run`.** There is no read-only "what would
+  this export contain" capability, so a reviewer who should be able to inspect scope and
+  coverage without being able to take an extract cannot be granted that today.
+- **`matter`'s `min:3` floor lives in `ExportsController`, not in the domain.**
+  `ExportRunRecorder::begin()` enforces only non-blank and `MATTER_MAX_LENGTH` (the maximum
+  *is* shared). A second entry point — a job, a console command — would inherit the maximum
+  and not the minimum.
 - **A real socket abort may not record.** `finally { fail(ABORTED) }` is best-effort; under
   default `ignore_user_abort` a genuine client disconnect terminates the request without
   running `finally`, so a **reaper for stale `running` rows is owed**. (Task 7.)
 - **The CSV carries no coverage section and no roster**, and by hard requirement says so
   **only** in the README and the UI — a leading `#` comment row would offset every column in a
   spreadsheet. (Task 8.)
-- **No UTF-8 BOM on the CSV**, so Excel on Windows may mangle non-ASCII. (Task 8.)
-- **Formula-injection reachability is undocumented** for the five verbatim CSV columns
-  (`resource_id`, `procedure`, `actor_id`, `actor_type`, `resource_type`). (Task 8.)
-- **Training records are audited on creation only** — `update()` writes no audit row, so a
-  completion date can be backdated invisibly. Disclosed in the coverage caveats. (Task 5.)
+- **The CSV carries no run identity either** — no run id, no digest, no `matter`, no tenant.
+  A downloaded CSV cannot be tied back to its ledger row from its own contents; only the JSON
+  bundle's header states its own run id and matter. Anyone treating the CSV as evidence needs
+  to record the pairing out of band.
+- **A `#ERROR` line can be appended to a *complete* CSV.** `CsvWriter` has no equivalent of
+  `JsonBundleWriter`'s `$closed` guard, so a throw from `finish()` after a successful write —
+  the failure path that exists precisely because `finish()` touches the DB and the outbox —
+  lands in the `catch` and emits a 2-column `#ERROR` row at the bottom of a 13-column grid.
+  The bytes above it are genuine and the ledger row is the authoritative signal.
+- **Spreadsheet formula injection: present, not currently reachable.** Four CSV columns are
+  emitted verbatim with no `'`-prefixing or equivalent — `resource_id`, `procedure`,
+  `actor_type`, `resource_type` — so a value beginning `=`, `+`, `@` or `-` would be evaluated
+  by Excel or LibreOffice on open. Nothing user-controlled reaches them today: every platform
+  writer puts uuids in `resource_id`, table names in `resource_type`, and code constants in
+  `procedure` / `actor_type` (`actor_id` and the event id are uuid columns; `trace_id` is
+  platform-generated). **It becomes reachable the day an audited model uses a user-supplied
+  primary key.** `changed_fields` (column names) and `values` (always prefixed `<field>: `)
+  are safe by construction. Treat this as a standing constraint on what may be audited.
+- **staff-hub training records are audited on creation only** — `update()` writes no audit row,
+  so a completion date can be backdated invisibly. The other sources in the family (training
+  modules, OEM certifications) **do** audit updates. Disclosed in the coverage caveats, and
+  scoped that way since the final review; do not restate it as a claim about all training
+  records. (Task 5.)
+- **`values` is a JSON array, not an object, when it is empty or keyed only numerically.**
+  PHP canonicalises integer-like array keys to `int`, so `json_encode` emits `[]` / a list. It
+  is a consumer contract on the artifact of record and it is not going to be caught by a
+  schema written from one happy-path sample.
+- **`activitySummary[].breakdown` double-lists a resource/action pair** that differs only by
+  the soft-removal flag: `aggregate()` groups by that flag and the breakdown does not carry it.
+  The `total` per actor is correct; the breakdown just reads oddly.
 - **§314.4(e) citation attaches to every training row**, including product and safety training.
   An accepted granularity trade-off; the family label says what it holds. (M12.)
 
@@ -254,11 +317,28 @@ table.
   for this plugin. Comment-only; the code is correct.
 - **M7 — `docs/test-harness-notes.md` says "verbatim from what exists"**, but the
   `bootComplianceExportAs()` snippet is an adaptation of `vb-gratitude`'s.
-- **M13 — `isSoftRemoval()` checks the procedure tag before the `deleted_at` state.**
-  `AuditContext::$procedure` is a process-static and `AuditObserver` returns early *before*
-  `takeProcedure()`, so a leaked `.admin.softDelete` tag could be consumed by the next audited
-  write and file a create as `RECORD_REMOVAL`. Pre-existing core behaviour; consider
-  state-first ordering.
+- **M13 — FIXED in `cfdbf1f`, and it was not "pre-existing core behaviour".** The stale
+  process-static tag is core's; **trusting it over a contradicting `deleted_at` state was this
+  plugin's decision**, in this plugin's code, and it was reproduced end-to-end filing a `create`
+  as a §314.4(c)(6) record removal. `isSoftRemoval()` now reads the tag as a hint the payload
+  state can overrule: a tagged event whose `after` carries `deleted_at => null` is refused,
+  while a tagged event with no `deleted_at` key still stands (a payload cannot contradict what
+  it does not carry). **Do not revert to tag-first ordering.** See the successor item below.
+- **NEW, open — `AuditEventReader::SOFT_REMOVAL_SQL` was not updated with M13's fix.** The SQL
+  predicate feeding `aggregate()` is still `procedure LIKE '%.admin.softDelete' OR (before
+  deleted_at IS NULL AND after deleted_at IS NOT NULL)`, so it returns true on the tag alone.
+  For a stale-tagged event whose `after` carries `deleted_at => null`, **COVERAGE counts it
+  under Record removal while the event listing files it under Change management** — the two
+  halves of one legal document disagreeing, which is exactly what mirroring the predicate into
+  SQL exists to prevent. Same for a `family=record_removal` filter: counted, not listed. Not
+  fixed here because this pass was documentation-only. The shape of the fix is a guard on the
+  tag branch that refuses a present-but-null key —
+  `NOT (after_json->'deleted_at' IS NOT NULL AND after_json->>'deleted_at' IS NULL)`, which
+  separates "key present, JSON null" from "key absent" without needing the `?` existence
+  operator (a literal `?` in raw SQL collides with PDO placeholders) — plus a test case.
+  `tests/Feature/AuditEventReaderTest.php`'s "flags soft removals in the aggregate so coverage
+  counts match the streamed events" is where the agreement suite lives, and it has no case for
+  a tagged row with a contradicting payload.
 - **M14 — `overrideTables()`'s declaration-order contract is untested**
   (`toEqualCanonicalizing` is order-insensitive), and `rowFamilies()` is only asserted
   negatively, so a tenth family could join it with no `familyFor()` path and stay green.
@@ -273,6 +353,49 @@ table.
 - **The migration's managed-host branch is unexercised.** The owner step is legitimately
   skipped there, and it is correct by inspection, but `DB_USERNAME=postgres` on this substrate
   so the branch never runs in the gate. (Task 10.)
+- **The `app_user` grant is not mutation-provable on this substrate.** With `applyRls()`
+  removed from the migration *entirely*, the live grant test still passed: core's baseline
+  schema runs `ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT SELECT, INSERT, UPDATE, DELETE
+  ON TABLES TO app_user`, so any new public table gets `app_user` DML here regardless. Five of
+  the six FORCE-RLS elements go red under mutation; this one cannot. It is covered instead by a
+  **source-level assertion** — one regex over the migration text pinning the `pg_roles` guard,
+  the target table and the grantee together (mutation-tested three ways), because the
+  extracted-install host the guarded grant exists for is exactly the host this harness is not.
+  Never read a green live grant test as proof the migration's own `GRANT` executed.
+- **The family filter is applied in PHP, after the SQL scan.** A family is derived
+  (`ControlFamilyMap::familyFor()`), so `stream()` filters it per row and `aggregate()` filters
+  the returned collection. A single-family request still scans the whole tenant range. Fine at
+  current volumes; the first performance complaint on a multi-year export will be this.
+- **`vendor_onboarding` is in `TABLE_OVERRIDES` and `SOURCE_PROBE_TABLES` but has never been in
+  `AuditableRegistry`.** It is mapped for future-proofing, so today it can only ever contribute
+  `source_not_installed` to the §314.4(f) probe and can never produce a row. Harmless, but
+  anyone auditing the map against the registry will trip over it — it is deliberate.
+- **Regenerating the scaffold silently reverts both generator fixes.** `writeModel()` emits
+  `extends Model` (breaks `ExportRun::create()` against a uuid PK and NOT NULL tenant columns)
+  and the generated migration omits `OWNER TO postgres` (removes FORCE-RLS element 6). Both
+  were fixed **in this repo only** — `vctrbase-toolbox` was deliberately not touched — so a
+  re-run of the generator over this tree undoes them with no test failure at generation time.
+- **The throwaway core worktree persists.** `scripts/test-in-app.sh` never removes
+  `../../vctrbase-php-vb-compliance-export-test`; it reuses it and re-pins it on every run (a
+  changed `CORE_REF` re-checks-out rather than recreates). It stays in the main checkout's
+  `git worktree list` indefinitely — `git worktree remove` it when the build is done, and
+  remove it first if anything about it looks wrong before repinning.
+- **Vitest runs with no config file.** There is no `vitest.config.*` and no root
+  `vite.config.ts`, so `npm run test` uses Vitest defaults (each suite carries
+  `// @vitest-environment jsdom` in a docblock) while `npm run build` resolves through
+  `vite.plugin.config.ts`. Tests and build therefore resolve the same sources through
+  different configs; anything added to the build config is not in force under test.
+
+### Verification limits — read before repeating "ready to release"
+
+- **Nothing has ever been verified in a live browser.** No install-and-enable cycle was run
+  against a running stack, the page has never been rendered by a browser, and the Tailwind
+  utility classes in `ui/entry.tsx` are unverified against the host's stylesheet. Every UI
+  guarantee in this document rests on jsdom tests and on the signed-install boot test, which
+  proves the ESM entry is *present in the artifact*, not that it mounts and renders in the
+  product. This is material to any "ready to release" claim and is the first thing to close.
+- The RLS proof is **substrate-bound**: it proves the migration produces a correct end state on
+  the pinned harness substrate, not on a managed host whose ownership branch differs.
 
 ### Resolved during the build (recorded so they are not re-reported)
 
@@ -281,17 +404,35 @@ table.
 - **M17** — `ExportFilters` now validates the families list against `rowFamilies()` rather than
   `families()`, so `access_controls` / `activity_monitoring` can no longer be requested as row
   filters and yield a signed zero-row artifact. **Closed.**
+- **M13** — state now overrules the procedure tag in `isSoftRemoval()`. **Closed**, but see the
+  open successor above: the SQL mirror still has the old semantics.
+- **No UTF-8 BOM on the CSV** — closed in `cfdbf1f`. The file now leads with `EF BB BF`, hashed
+  with every other byte, because every row's `citation` cell carries a literal `§` and Excel on
+  Windows would otherwise render mojibake on every line.
+- **`occurredAt` truncated to the second** — closed in `cfdbf1f`; it now formats
+  `Y-m-d\TH:i:s.uP`, so two events 800 ms apart no longer export identically.
+- **`/runs` gave no signal that the chain was partial** — closed in `cfdbf1f` on the server
+  (`total` + `hasMore`). Still open in the UI, which ignores both. See above.
+- **The CSV escape rationale was wrong in the docs** — the trailing-backslash story was the
+  mild case, not the corruption. Corrected in `CsvWriter`'s docblock, the README and §6 above.
+  The argument itself was always right.
 
 ## 8. Release steps — LEFT UNEXECUTED
 
 **None of the following has been done, and none may be done without explicit owner approval in
 chat.** Listed in order.
 
-1. **Whole-branch code review of `feat/compliance-export`** — the one remaining process step
-   before release, run by the owner. Focus areas: the redaction fail-closed guarantee; the
-   sole-import contract; RLS on the ledger table; tenant scoping and null-tenant exclusion in
-   `AuditEventReader`; and whether the COVERAGE section's claims are actually supported by the
-   data. *Requires owner approval.*
+1. **Whole-branch code review of `feat/compliance-export`** — **this has now been run.** It
+   confirmed the expensive properties hold (no value leak in either disclosure mode, the digest
+   covers exactly the delivered bytes, CSV and JSON classify identically, the SQL and PHP
+   soft-removal predicates agree across the divergence cases it examined) and found the
+   failures concentrated in the *emitted text*, which for this plugin is the product. Its code
+   blockers were fixed in `cfdbf1f` (M13 plus six false coverage statements, and three cheap
+   wins: microsecond `occurredAt`, the CSV BOM, `/runs` `total` + `hasMore`); its documentation
+   blockers — five false claims in `README.md` and this file — were fixed in the commit that
+   carries this sentence. **One finding is still open and is recorded in §7**: the SQL mirror of
+   `isSoftRemoval()` did not get M13's fix. Owner sign-off on the branch is what remains.
+   *Requires owner approval.*
 2. **Bump `manifest.json` `version`** from `0.1.0` (and `marketplace/manifest.json` to match),
    and move the `[Unreleased]` block in `CHANGELOG.md` under the new version heading.
    *Requires owner approval.*
