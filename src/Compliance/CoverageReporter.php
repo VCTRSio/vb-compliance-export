@@ -64,6 +64,7 @@ final class CoverageReporter
             'vendor_profiles',
             'vendor_documents',
             'vendor_credentials',
+            'vendor_onboarding', // not registered today; kept in step with TABLE_OVERRIDES
         ],
     ];
 
@@ -124,20 +125,20 @@ final class CoverageReporter
 
     /** @var array<int, string> */
     private const PLATFORM_GAPS = [
-        'No authentication trail exists. This application writes no login, logout or '
-            .'failed sign-in record, and none appears in the audit log.',
-        'No network or session origin is recorded: no IP address and no user agent. '
-            .'The audit table has ip_address and user_agent columns, but nothing writes '
-            .'them, so they are always empty.',
+        'No authentication trail is produced by this application. It writes no login, '
+            .'logout or failed sign-in record, and none appears in the audit log.',
+        'No network or session origin is recorded by this application: no IP address '
+            .'and no user agent. The audit table has ip_address and user_agent columns, '
+            .'but this application never writes them.',
         'Customer records are not audited. Access to and modification of the customers '
             .'table produces no audit events.',
         'Scheduled retention enforcement is invisible. Retention purges delete through the '
             .'query builder, which fires no model events and therefore writes no audit row, '
             .'so no evidence of retention enforcement appears in this export.',
-        'Impersonation is not recorded. The audit table has is_impersonated and '
-            .'impersonated_by columns, but nothing writes them, so this export cannot '
-            .'show whether an action was performed by an administrator acting as another '
-            .'user.',
+        'Impersonation is not recorded by this application. The audit table has '
+            .'is_impersonated and impersonated_by columns, but this application never '
+            .'writes them, so this export cannot show whether an action was performed '
+            .'by an administrator acting as another user.',
     ];
 
     /**
@@ -180,7 +181,14 @@ final class CoverageReporter
                 'label' => ControlFamilyMap::label($key),
                 'citation' => ControlFamilyMap::citation($key),
                 'state' => $this->stateFor($key, $count, $installedTables, $filters),
-                'crossCut' => $key === ControlFamilyMap::ACTIVITY_MONITORING,
+                // crossCut marks a count that is NOT a disjoint subset of the event
+                // total, so a reader summing the column does not double-count.
+                // activity_monitoring sums every other family; access_controls counts
+                // PEOPLE, not events, once Task 7 writes the roster size into it.
+                'crossCut' => in_array($key, [
+                    ControlFamilyMap::ACTIVITY_MONITORING,
+                    ControlFamilyMap::ACCESS_CONTROLS,
+                ], true),
                 'count' => $count,
                 'caveat' => $this->caveatFor($key),
             ];
@@ -240,16 +248,43 @@ final class CoverageReporter
      */
     private function reachableUnderFilters(string $family, ExportFilters $filters): bool
     {
-        if ($filters->families !== [] && ! in_array($family, $filters->families, true)) {
+        // THE TWO NON-ROW FAMILIES ARE ANSWERED FIRST, BEFORE THE MEMBERSHIP TEST.
+        //
+        // Ordering is load-bearing, not style. ExportFilters rejects both of these as
+        // filter VALUES (familyFor() can never return either, so filtering on one
+        // emptied the aggregate by construction) -- which means neither can ever appear
+        // in $filters->families, and a plain membership test therefore answers "not
+        // listed, so excluded" for both under ANY families filter. That is the same
+        // false exclusion the action-filter bug produced, just reached from the other
+        // side, and a false exclusion hides a genuine gap: the worse of the two errors.
+        //
+        // Access controls is a memberships SNAPSHOT, not an event stream, so neither an
+        // action nor a family filter narrows it. Marking it excluded would also
+        // contradict Task 7, which overwrites the row with the roster size -- a non-zero
+        // count sitting beside a state saying the scope excluded it.
+        if ($family === ControlFamilyMap::ACCESS_CONTROLS) {
+            return true;
+        }
+
+        // Activity monitoring is a CROSS-CUT: familyFor() never returns it, but its
+        // count sums every admitted row. Asking "can familyFor() return it?" answered
+        // no under any action filter, so it reported excluded_by_filter while
+        // create/update rows were feeding its count. It is reachable whenever ANY row
+        // family is -- and delegating to those row families applies both the action and
+        // the family filter correctly, which a membership test on the cross-cut's own
+        // key cannot do.
+        if ($family === ControlFamilyMap::ACTIVITY_MONITORING) {
+            foreach (ControlFamilyMap::rowFamilies() as $rowFamily) {
+                if ($this->reachableUnderFilters($rowFamily, $filters)) {
+                    return true;
+                }
+            }
+
             return false;
         }
 
-        // Access controls is a memberships SNAPSHOT, not an event stream, so an action
-        // filter cannot narrow it. Marking it excluded would contradict Task 7, which
-        // overwrites the row with the roster size -- a non-zero count sitting beside a
-        // state saying the scope excluded it.
-        if ($family === ControlFamilyMap::ACCESS_CONTROLS) {
-            return true;
+        if ($filters->families !== [] && ! in_array($family, $filters->families, true)) {
+            return false;
         }
 
         if ($filters->actions === []) {

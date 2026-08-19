@@ -101,6 +101,92 @@ it('reports a family the scope excluded as excluded_by_filter, not as empty', fu
     expect(familyState($report, M::CHANGE_MANAGEMENT)['state'])->toBe(C::STATE_EMPTY_SOURCE_PRESENT);
 });
 
+it('never falsely excludes the activity-monitoring cross-cut', function () {
+    // familyFor() can never RETURN activity_monitoring, but its count sums every
+    // admitted row -- so asking "can familyFor() return it?" answered no under any
+    // action filter and reported excluded_by_filter while create/update rows were
+    // feeding its count. A false exclusion hides a genuine gap, the worse error.
+    $filters = new ExportFilters(
+        'rooftop', '11111111-1111-1111-1111-111111111111',
+        Carbon::parse('2026-01-01'), Carbon::parse('2026-12-31'),
+        [], ['create', 'update'],
+    );
+
+    expect(familyState((new C)->report([], null, $filters), M::ACTIVITY_MONITORING)['state'])
+        ->toBe(C::STATE_EMPTY_SOURCE_PRESENT);
+});
+
+it('never falsely excludes either cross-cut under a families filter', function () {
+    // The SAME false exclusion reached from the other side. The families membership
+    // test used to run first, and neither cross-cut can ever appear in that list
+    // (ExportFilters rejects both as filter values) -- so any families filter answered
+    // "not listed, therefore excluded" for both. But secure_disposal rows DO feed
+    // activity monitoring's count, and the roster is in the bundle either way.
+    $filters = new ExportFilters(
+        'rooftop', '11111111-1111-1111-1111-111111111111',
+        Carbon::parse('2026-01-01'), Carbon::parse('2026-12-31'),
+        [], [], [], [M::SECURE_DISPOSAL],
+    );
+
+    $report = (new C)->report([], null, $filters);
+
+    expect(familyState($report, M::ACTIVITY_MONITORING)['state'])
+        ->not->toBe(C::STATE_EXCLUDED_BY_FILTER);
+    expect(familyState($report, M::ACCESS_CONTROLS)['state'])
+        ->not->toBe(C::STATE_EXCLUDED_BY_FILTER);
+    // A row family the filter really does exclude still reports excluded.
+    expect(familyState($report, M::CHANGE_MANAGEMENT)['state'])
+        ->toBe(C::STATE_EXCLUDED_BY_FILTER);
+});
+
+it('keeps the activity-monitoring count equal to the sum of the non-crossCut families', function () {
+    // This is what crossCut asserts arithmetically: the flagged counts are NOT disjoint
+    // subsets of the event total, so a regulator summing the whole column double-counts.
+    $report = (new C)->report([
+        ['actor_id' => 'a', 'resource_type' => 'inventory_vehicles', 'action' => 'update',
+            'is_soft_removal' => false, 'total' => 3],
+        ['actor_id' => 'a', 'resource_type' => 'vendor_profiles', 'action' => 'create',
+            'is_soft_removal' => false, 'total' => 5],
+        ['actor_id' => 'a', 'resource_type' => 'inventory_vehicles', 'action' => 'delete',
+            'is_soft_removal' => false, 'total' => 7],
+    ]);
+
+    $disjoint = collect($report['families'])->reject->crossCut->sum('count');
+
+    expect(familyState($report, M::ACTIVITY_MONITORING)['count'])->toBe(15)->toBe($disjoint);
+});
+
+it('marks both non-disjoint counts as crossCut', function () {
+    // access_controls counts PEOPLE once Task 7 writes the roster size, so summing it
+    // into an event total is the same arithmetic error crossCut exists to prevent.
+    $report = (new C)->report([]);
+
+    expect(familyState($report, M::ACTIVITY_MONITORING)['crossCut'])->toBeTrue();
+    expect(familyState($report, M::ACCESS_CONTROLS)['crossCut'])->toBeTrue();
+    expect(familyState($report, M::CHANGE_MANAGEMENT)['crossCut'])->toBeFalse();
+});
+
+it('rejects the two non-row families as filter values', function () {
+    // AuditEventReader::matchesFamily() routes through familyFor(), which can never
+    // return either -- so the aggregate came back empty BY CONSTRUCTION and COVERAGE
+    // reported "installed, nothing happened" for a scope that could not return a row.
+    $build = static fn (array $families) => new ExportFilters(
+        'rooftop', '11111111-1111-1111-1111-111111111111',
+        Carbon::parse('2026-01-01'), Carbon::parse('2026-12-31'),
+        [], [], [], $families,
+    );
+
+    foreach ([M::ACTIVITY_MONITORING, M::ACCESS_CONTROLS] as $family) {
+        expect(fn () => $build([$family]))
+            ->toThrow(InvalidArgumentException::class, 'cannot be used as a filter');
+    }
+
+    // Every row family still passes, so the tightening narrowed nothing legitimate.
+    foreach (M::rowFamilies() as $family) {
+        expect($build([$family])->families)->toBe([$family]);
+    }
+});
+
 it('never marks the access-controls snapshot excluded by an action filter', function () {
     // It is a memberships snapshot, not an event stream, and Task 7 overwrites its
     // count with the roster size -- an "excluded" state there would contradict a

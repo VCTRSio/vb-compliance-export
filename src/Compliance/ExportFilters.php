@@ -66,10 +66,17 @@ final class ExportFilters
             }
         }
 
-        $unknown = array_diff($families, ControlFamilyMap::families());
-        if ($unknown !== []) {
+        // Validated against rowFamilies(), NOT families(). access_controls is a
+        // memberships snapshot and activity_monitoring is a derived cross-cut, so
+        // familyFor() can never return either -- filtering on one made the aggregate
+        // empty BY CONSTRUCTION, and COVERAGE then reported "the source is installed
+        // and nothing happened" under 314.4(c)(8) for a scope that could not have
+        // returned a row.
+        $unfilterable = array_diff($families, ControlFamilyMap::rowFamilies());
+        if ($unfilterable !== []) {
             throw new InvalidArgumentException(
-                'Unknown control families: '.implode(', ', $unknown),
+                'These control families cannot be used as a filter: '
+                .implode(', ', $unfilterable),
             );
         }
     }
