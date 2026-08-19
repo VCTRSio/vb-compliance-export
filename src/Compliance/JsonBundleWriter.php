@@ -12,13 +12,31 @@ namespace Vctrs\Plugins\VbComplianceExport\Compliance;
  * feeds the digest, so the hash covers exactly the bytes the client received -- not a
  * re-serialisation of them.
  *
- * Section order is header, coverage, families -- coverage sits near the top where a
- * reader meets the caveats BEFORE the evidence, which is the entire point of the
- * declared-gaps framing. That is affordable because per-family counts come from a
- * cheap aggregate query rather than from the scan.
+ * Section order is header, coverage, events, accessControlRoster, activitySummary,
+ * complete. Two properties of that order are load-bearing:
+ *
+ *  - Coverage sits near the top, so a reader meets the caveats BEFORE the evidence.
+ *    That is the entire point of the declared-gaps framing, and it is affordable
+ *    because per-family counts come from a cheap aggregate query, not from the scan.
+ *  - Nothing before `events` depends on the scan, so a throw from the row generator --
+ *    a dropped connection during a multi-year keyset scan is the realistic case --
+ *    happens with a header already on the wire and abort() can close a document that
+ *    still PARSES and self-declares incomplete.
+ *
+ * `events` is a FLAT stream, each event carrying its own controlFamily, rather than
+ * nested under per-family sections. Grouping would force the whole result set into
+ * memory before the first byte -- O(total rows), and in a full-value export each entry
+ * carries raw before/after payloads. The regulator-legible grouping still lives in the
+ * coverage section, which carries every family's label, citation, state, count and
+ * caveat; a consumer groups on the field.
  */
 final class JsonBundleWriter
 {
+    /** Tracks what is open, so abort() can close the document rather than truncate it. */
+    private bool $started = false;
+
+    private bool $eventsOpen = false;
+
     public function __construct(
         private readonly RedactionPolicy $redaction,
         private readonly ExportRunRecorder $recorder,
@@ -28,7 +46,7 @@ final class JsonBundleWriter
      * @param  callable(string): void  $emit
      * @param  array<string, mixed>  $header
      * @param  array<string, mixed>  $coverage
-     * @param  iterable<array<string, mixed>>  $rows      normalised event arrays
+     * @param  iterable<array<string, mixed>>  $rows  normalised event arrays
      * @param  array<int, array<string, mixed>>  $roster
      * @param  array<int, array{actor_id: string|null, resource_type: string|null, action: string, total: int}>  $aggregate
      */
@@ -46,23 +64,9 @@ final class JsonBundleWriter
             $emit($chunk);
         };
 
-        // Buffer rows by family. Bounded by families, not by result-set size: each
-        // family's events are flushed as soon as that family is written.
-        $byFamily = [];
-        foreach ($rows as $row) {
-            $family = ControlFamilyMap::familyFor(
-                $row['resource_type'] ?? null,
-                (string) $row['action'],
-                ControlFamilyMap::isSoftRemoval(
-                    $row['before_json'] ?? null,
-                    $row['after_json'] ?? null,
-                    $row['procedure'] ?? null,
-                ),
-            );
-            $byFamily[$family][] = $this->normalise($row);
-            $this->recorder->countRow();
-        }
-
+        // Header and coverage FIRST, before a single row is touched -- see the class
+        // docblock for why both properties of that order matter.
+        //
         // array_merge, not `+`: the scope and the disclosure stamp are computed from the
         // objects actually in force and MUST win over anything the caller passed. Under
         // a left-biased `+` a caller could hand in valuesIncluded:false and have a
@@ -79,53 +83,70 @@ final class JsonBundleWriter
             'valueDisclosure' => $this->redaction->disclosureLevel(),
         ])));
 
+        // Set AFTER the first successful emit, not before: if the header failed to
+        // encode, nothing is on the wire and abort() must not prepend a comma to an
+        // empty buffer.
+        $this->started = true;
+
         $out(',"coverage":'.$this->json($coverage));
 
-        $out(',"families":[');
+        $out(',"events":[');
+        $this->eventsOpen = true;
 
         $first = true;
-        foreach ($coverage['families'] as $family) {
-            $key = $family['key'];
-            $events = $byFamily[$key] ?? [];
-
-            $section = [
-                'key' => $key,
-                'label' => $family['label'],
-                'citation' => $family['citation'],
-                'state' => $family['state'],
-                'caveat' => $family['caveat'],
-                'count' => $family['count'],
-                'events' => $events,
-            ];
-
-            // The access-controls family is a roster snapshot, never an event list, so
-            // it carries `roster` and its count is the roster size.
-            //
-            // BOTH count AND state are overwritten. CoverageReporter always emits this
-            // family as empty_source_present/0 because familyFor() can never return it,
-            // and overwriting only the count publishes "the source is installed;
-            // nothing happened in range" beside N people holding roles.
-            if ($key === ControlFamilyMap::ACCESS_CONTROLS) {
-                $section['roster'] = $roster;
-                $section['count'] = count($roster);
-                $section['state'] = $roster === []
-                    ? CoverageReporter::STATE_EMPTY_SOURCE_PRESENT
-                    : CoverageReporter::STATE_POPULATED;
-            }
-
-            // Activity monitoring is a derived per-actor summary, not a bucket: its
-            // rows are already listed under the families they belong to, so repeating
-            // them here would double the artifact and imply a second set of events.
-            if ($key === ControlFamilyMap::ACTIVITY_MONITORING) {
-                $section['events'] = [];
-                $section['actorSummary'] = $this->actorSummary($aggregate);
-            }
-
-            $out(($first ? '' : ',').$this->json($section));
+        foreach ($rows as $row) {
+            $out(($first ? '' : ',').$this->json($this->normalise($row)));
             $first = false;
+            $this->recorder->countRow();
         }
 
-        $out(']}');
+        $out(']');
+        $this->eventsOpen = false;
+
+        // The two families familyFor() can never populate, carried as their own keys:
+        // access controls is a point-in-time roster snapshot rather than an event list,
+        // and activity monitoring is a derived per-actor summary whose underlying rows
+        // are already in `events` -- repeating them would double the artifact and imply
+        // a second set of events.
+        $out(',"accessControlRoster":'.$this->json($roster));
+        $out(',"activitySummary":'.$this->json($this->actorSummary($aggregate)));
+
+        $out(',"complete":true}');
+    }
+
+    /**
+     * Close a document whose stream failed, so it still parses.
+     *
+     * An unparseable body is indistinguishable from a truncation in transit, and in a
+     * discovery dispute that is exactly the distinction that matters.
+     *
+     * Deliberately writes through $emit and NOT through $out: these bytes are not part
+     * of the evidence, and the ledger row keeps a null digest on this path.
+     *
+     * @param  callable(string): void  $emit
+     */
+    public function abort(callable $emit, string $runId, string $message): void
+    {
+        if (! $this->started) {
+            // Nothing has been emitted, so there is no open structure to close and the
+            // whole document is the failure notice.
+            $emit($this->json([
+                'complete' => false,
+                'error' => ['message' => $message, 'runId' => $runId],
+            ]));
+
+            return;
+        }
+
+        if ($this->eventsOpen) {
+            $emit(']');
+            $this->eventsOpen = false;
+        }
+
+        $emit(',"complete":false,"error":'.$this->json([
+            'message' => $message,
+            'runId' => $runId,
+        ]).'}');
     }
 
     /**
@@ -145,6 +166,18 @@ final class JsonBundleWriter
 
         return [
             'id' => (string) ($row['id'] ?? ''),
+            // The grouping key, carried on every event now that the artifact is a flat
+            // stream. Derived through the SAME ControlFamilyMap call the coverage
+            // aggregate uses, so the counts and the listing cannot disagree.
+            'controlFamily' => ControlFamilyMap::familyFor(
+                $row['resource_type'] ?? null,
+                (string) $row['action'],
+                ControlFamilyMap::isSoftRemoval(
+                    $row['before_json'] ?? null,
+                    $row['after_json'] ?? null,
+                    $row['procedure'] ?? null,
+                ),
+            ),
             'occurredAt' => $row['created_at'] ?? null,
             'actorId' => $row['actor_id'] ?? null,
             'actorType' => $row['actor_type'] ?? null,

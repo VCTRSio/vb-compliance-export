@@ -26,8 +26,31 @@ final class ComplianceExportService
     /** @return array<string, mixed> */
     public function coverage(ExportFilters $filters): array
     {
-        $report = $this->coverageReporter->report(
+        return $this->coverageFor(
+            $filters,
             $this->reader->aggregate($filters),
+            $this->rosterReader->roster($filters->tenantType, $filters->tenantId),
+        );
+    }
+
+    /**
+     * The ONLY place the coverage report is assembled.
+     *
+     * Both the preview endpoint and the streamed artifact go through here. An earlier
+     * revision had streamJson() call the reporter directly, so the access-controls
+     * overwrite reached the artifact's families listing but not its coverage block --
+     * the same document then said "count 3, populated" in one section and "count 0,
+     * the source is installed and nothing happened" in the other, under 314.4(c)(1).
+     * The coverage block is the part a regulator reads first.
+     *
+     * @param  array<int, array<string, mixed>>  $aggregate
+     * @param  array<int, array<string, mixed>>  $roster
+     * @return array<string, mixed>
+     */
+    private function coverageFor(ExportFilters $filters, array $aggregate, array $roster): array
+    {
+        $report = $this->coverageReporter->report(
+            $aggregate,
             null,
             // Passed, not omitted: without it a family the scope excluded reports
             // "the source is installed and nothing happened in range" instead of
@@ -35,9 +58,7 @@ final class ComplianceExportService
             $filters,
         );
 
-        $roster = $this->rosterReader->roster($filters->tenantType, $filters->tenantId);
-
-        // Keep the preview honest about the one family the aggregate cannot see.
+        // Keep the report honest about the one family the aggregate cannot see.
         // BOTH count and state must be overwritten: a count with the untouched
         // empty_source_present state is a self-contradicting row, and leaving both
         // untouched publishes "Access controls - 0" on a host that necessarily has
@@ -63,17 +84,24 @@ final class ComplianceExportService
         // begin() BEFORE the StreamedResponse, never inside its callback: it can throw
         // (blank matter, divergent tenant, already begun), and inside the callback that
         // would surface after the headers are out instead of as a clean 4xx.
+        //
+        // The writer is constructed BEFORE begin() so that a failure to build it cannot
+        // leave a permanent orphan ledger row at 'running' for an export that never
+        // emitted a byte.
         $recorder = new ExportRunRecorder;
+        $writer = new JsonBundleWriter(new RedactionPolicy($includeValues), $recorder);
+
         $run = $recorder->begin($filters, $actorId, $matter, 'json', $includeValues);
 
         $aggregate = $this->reader->aggregate($filters);
-        $coverage = $this->coverageReporter->report($aggregate, null, $filters);
         $roster = $this->rosterReader->roster($filters->tenantType, $filters->tenantId);
-
-        $writer = new JsonBundleWriter(new RedactionPolicy($includeValues), $recorder);
+        // Through coverageFor(), so the artifact's coverage block carries the same
+        // access-controls overwrite the preview does. Calling the reporter directly
+        // here is what made one document contradict itself.
+        $coverage = $this->coverageFor($filters, $aggregate, $roster);
 
         $response = new StreamedResponse(function () use (
-            $writer, $filters, $coverage, $roster, $aggregate, $recorder, $run
+            $writer, $filters, $coverage, $roster, $aggregate, $recorder, $run, $matter
         ): void {
             $emit = static function (string $chunk): void {
                 echo $chunk;
@@ -84,7 +112,13 @@ final class ComplianceExportService
                 $writer->write(
                     $emit,
                     $filters,
-                    ['runId' => $run->id, 'generatedAt' => now()->toIso8601String()],
+                    [
+                        'runId' => $run->id,
+                        // The document of record states its own stated purpose. Without
+                        // this it was recoverable only by joining runId to the ledger.
+                        'matter' => $matter,
+                        'generatedAt' => now()->toIso8601String(),
+                    ],
                     $coverage,
                     $this->rows($filters),
                     $roster,
@@ -92,21 +126,29 @@ final class ComplianceExportService
                 );
                 $recorder->finish();
             } catch (Throwable $e) {
-                // Headers are long gone, so the status code cannot change. Terminate
-                // the document with an explicit error key and mark the ledger row
-                // failed -- a truncated artifact must announce itself.
+                // Headers are long gone, so the status code cannot change. Close the
+                // document so it still PARSES and says so about itself: a consumer must
+                // be able to tell "the platform reported a failed extract" from "the
+                // file was corrupted in transit".
                 $recorder->fail();
-                $emit(',"error":'.json_encode([
-                    'message' => 'Export failed before completion; this artifact is incomplete.',
-                    'runId' => $run->id,
-                ], JSON_THROW_ON_ERROR).'}');
+                $writer->abort(
+                    $emit,
+                    $run->id,
+                    'Export failed before completion; this artifact is incomplete.',
+                );
 
                 report($e);
             } finally {
-                // Safe because the recorder is terminal-guarded: a no-op after a
-                // successful finish() and after fail(). It exists so a run can never be
-                // stranded at 'running' -- the chain of custody must record that a bulk
-                // extract was attempted even when it did not complete.
+                // Best effort for a client disconnect, and safe because the recorder is
+                // terminal-guarded: a no-op after a successful finish() and after
+                // fail(). It exists so a run can never be stranded at 'running' -- the
+                // chain of custody must record that a bulk extract was attempted even
+                // when it did not complete.
+                //
+                // HONEST LIMIT: with ignore_user_abort at its default, PHP terminates
+                // the request at the next write on a real socket abort, so this finally
+                // may not run at all. A reaper for stale 'running' rows is the real
+                // fix and belongs in a later round.
                 $recorder->fail(ExportRunRecorder::STATUS_ABORTED);
             }
         });
@@ -127,10 +169,13 @@ final class ComplianceExportService
         string $matter,
         bool $includeValues,
     ): StreamedResponse {
+        // Construct the writer BEFORE begin(). Otherwise a failure here (a missing
+        // class, a bad policy) inserts the ledger row and then fatals, leaving a
+        // permanent orphan row at 'running' for an export that never emitted a byte.
         $recorder = new ExportRunRecorder;
-        $run = $recorder->begin($filters, $actorId, $matter, 'csv', $includeValues);
-
         $writer = new CsvWriter(new RedactionPolicy($includeValues), $recorder);
+
+        $run = $recorder->begin($filters, $actorId, $matter, 'csv', $includeValues);
 
         $response = new StreamedResponse(function () use ($writer, $filters, $recorder): void {
             $emit = static function (string $chunk): void {
@@ -146,6 +191,8 @@ final class ComplianceExportService
                 $emit("#ERROR,export failed before completion; this file is incomplete\n");
                 report($e);
             } finally {
+                // Same best-effort disconnect record, and the same honest limit, as
+                // streamJson() -- see the note there.
                 $recorder->fail(ExportRunRecorder::STATUS_ABORTED);
             }
         });
