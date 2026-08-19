@@ -65,17 +65,25 @@ final class CoverageReporter
             'vendor_documents',
             'vendor_credentials',
             'vendor_onboarding', // not registered today; kept in step with TABLE_OVERRIDES
+            'partner_hub_rooms',
+            'partner_hub_action_items',
+            'partner_hub_releases',
         ],
     ];
 
-    private const ACTIVITY_CAVEAT = 'Activity monitoring covers record mutations across '
+    private const ACTIVITY_CAVEAT = 'Activity monitoring covers record mutations across most '
         .'audited resources, plus employee-PII view events where the staff-hub plugin is '
         .'installed. It does not cover authentication (no login trail exists), network or '
         .'session origin (no IP or user-agent is recorded), or access to customer records '
-        .'(the customers table is not audited).';
+        .'(the customers table is not audited). Some high-volume writers deliberately '
+        .'suppress their own audit rows -- the activity feed and the gamification ledger -- '
+        .'so their primary writes are absent from this count.';
 
     private const SENSITIVE_ACCESS_CAVEAT = 'The platform records exactly one kind of read: '
-        .'employee-PII views in the staff-hub plugin. No other read access is logged anywhere.';
+        .'employee-PII views in the staff-hub plugin. No other read is recorded in the '
+        .'audit log, so none other appears here. The platform does keep some read records '
+        .'outside the audit log -- an inventory bulk-export log, for one -- which this '
+        .'export does not draw on.';
 
     private const ACCESS_CONTROLS_CAVEAT = 'A point-in-time roster of current role '
         .'assignments, not an event history. Role changes over the reporting period are not '
@@ -94,10 +102,11 @@ final class CoverageReporter
     private const PERSONNEL_CAVEAT = 'Training records cover onboarding, OEM certification, '
         .'compliance, product and safety training. They are not specifically '
         .'information-security awareness training, and the platform records no field '
-        .'distinguishing which is which. Training records are audited ON CREATION ONLY: '
-        .'later edits to a record, including a change of completion date, produce no '
-        .'audit event, so this section evidences that records were entered and not that '
-        .'they have remained unaltered.';
+        .'distinguishing which is which. STAFF-HUB training records are audited ON CREATION ONLY: '
+        .'later edits to one, including a change of completion date, produce no audit '
+        .'event, so for those this section evidences that records were entered and not '
+        .'that they have remained unaltered. The other sources in this family -- training '
+        .'modules and OEM certifications -- do audit their updates.';
 
     /** @var array<int, array{citation: string, subject: string, reason: string}> */
     private const NOT_EVIDENCEABLE = [
@@ -106,7 +115,9 @@ final class CoverageReporter
         ['citation' => '§314.4(b)', 'subject' => 'Risk assessment',
             'reason' => 'A written assessment held outside the platform.'],
         ['citation' => '§314.4(c)(2)', 'subject' => 'Data inventory and mapping',
-            'reason' => 'No data-map registry exists in the platform.'],
+            'reason' => 'The platform holds partial data-source and field-lineage '
+                .'catalogues, but no data inventory scoped to customer information, and '
+                .'none of it is exported here.'],
         ['citation' => '§314.4(c)(3)', 'subject' => 'Encryption',
             'reason' => 'A deployment configuration property, not an event stream.'],
         ['citation' => '§314.4(c)(4)', 'subject' => 'Secure development practices',
@@ -132,9 +143,10 @@ final class CoverageReporter
             .'but this application never writes them.',
         'Customer records are not audited. Access to and modification of the customers '
             .'table produces no audit events.',
-        'Scheduled retention enforcement is invisible. Retention purges delete through the '
+        'Scheduled background maintenance is invisible. Automated retention purges, timeline '
+            .'auto-archiving and context-hub scheduled jobs mutate audited tables through the '
             .'query builder, which fires no model events and therefore writes no audit row, '
-            .'so no evidence of retention enforcement appears in this export.',
+            .'so none of that activity appears in this export.',
         'Impersonation is not recorded by this application. The audit table has '
             .'is_impersonated and impersonated_by columns, but this application never '
             .'writes them, so this export cannot show whether an action was performed '

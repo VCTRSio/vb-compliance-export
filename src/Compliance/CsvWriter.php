@@ -54,6 +54,12 @@ final class CsvWriter
             $emit($chunk);
         };
 
+        // UTF-8 BOM first, and hashed like every other byte. Not optional politeness:
+        // every row's citation column carries a literal 'section' sign, so without it
+        // Excel on Windows opens the file in the locale codepage and renders mojibake
+        // on EVERY line of a regulator-facing document.
+        $out("\xEF\xBB\xBF");
+
         $out($this->line(self::HEADERS));
 
         foreach ($rows as $row) {

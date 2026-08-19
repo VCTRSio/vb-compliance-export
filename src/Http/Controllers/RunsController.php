@@ -49,6 +49,15 @@ class RunsController
             ->values()
             ->all();
 
-        return ApiResponse::success(['runs' => $runs]);
+        // total + hasMore, because this table is labelled "the chain-of-custody ledger"
+        // and silently returning the newest 50 of 57 gives an auditor no signal the
+        // chain they are reading is partial.
+        $total = ExportRun::query()->count();
+
+        return ApiResponse::success([
+            'runs' => $runs,
+            'total' => $total,
+            'hasMore' => $total > count($runs),
+        ]);
     }
 }

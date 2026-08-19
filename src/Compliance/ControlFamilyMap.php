@@ -47,6 +47,14 @@ final class ControlFamilyMap
         'vendor_documents' => self::SERVICE_PROVIDER_OVERSIGHT,
         'vendor_credentials' => self::SERVICE_PROVIDER_OVERSIGHT,
         'vendor_onboarding' => self::SERVICE_PROVIDER_OVERSIGHT,
+        // partner-hub is in-tree, enabled by default, and holds the dealer's
+        // vendor-relationship records (its room model carries vendor_id/vendor_name).
+        // Without these, a default host running partner-hub but not vb-vendor-manager
+        // was told "source not installed" for 314.4(f) while every audited
+        // vendor-room mutation sat under change management.
+        'partner_hub_rooms' => self::SERVICE_PROVIDER_OVERSIGHT,
+        'partner_hub_action_items' => self::SERVICE_PROVIDER_OVERSIGHT,
+        'partner_hub_releases' => self::SERVICE_PROVIDER_OVERSIGHT,
     ];
 
     /** @var array<string, array{label: string, citation: string}> */
@@ -164,7 +172,22 @@ final class ControlFamilyMap
      */
     public static function isSoftRemoval(?array $before, ?array $after, ?string $procedure): bool
     {
+        // The tag is a HINT, and the state OVERRULES it. AuditContext::$procedure is a
+        // process-static that AuditObserver::write() abandons on its early returns
+        // (suppressed, not allowlisted, no TenantContext), so a stale
+        // `.admin.softDelete` tag can be consumed by the NEXT audited write. Trusting
+        // it blindly filed a `create` as a 314.4(c)(6) record removal whose own value
+        // cell read `deleted_at: (null) -> (null)` -- a wrong row in front of a
+        // regulator. Core knows the mechanism: AuditController drains the static in a
+        // finally for exactly this reason.
         if ($procedure !== null && str_ends_with($procedure, '.admin.softDelete')) {
+            // Refuse the tag when the payload contradicts it: a row that still exists
+            // and is not marked deleted was not a removal, whatever the tag says.
+            if ($after !== null && array_key_exists('deleted_at', $after)
+                && ($after['deleted_at'] ?? null) === null) {
+                return false;
+            }
+
             return true;
         }
 

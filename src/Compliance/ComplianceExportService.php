@@ -254,7 +254,11 @@ final class ComplianceExportService
     {
         return [
             'id' => $e->id,
-            'created_at' => $e->created_at?->toIso8601String(),
+            // Microseconds preserved. toIso8601String() truncates to the second, so two
+            // events 800ms apart exported identically and a reviewer sorting by
+            // occurred_at could not order them -- after the keyset cursor fought to keep
+            // that precision internally.
+            'created_at' => $e->created_at?->format('Y-m-d\TH:i:s.uP'),
             'actor_id' => $e->actor_id,
             'actor_type' => $e->actor_type,
             'action' => $e->action,

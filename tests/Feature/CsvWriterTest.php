@@ -133,7 +133,10 @@ it('starts with the header row and no leading comment', function () {
     // A leading # note would offset the columns in a spreadsheet, which is the CSV's
     // only reason to exist. Caveats live in the UI and README instead.
     expect($out)->not->toStartWith('#');
-    expect(strtok($out, "\n"))->toBe(implode(',', CsvWriter::HEADERS));
+    // The BOM leads the file: every citation cell carries a literal section sign, and
+    // without it Excel on Windows renders mojibake on every row.
+    expect($out)->toStartWith("\xEF\xBB\xBF");
+    expect(strtok(substr($out, 3), "\n"))->toBe(implode(',', CsvWriter::HEADERS));
 });
 
 it('emits one row per event tagged with its control family', function () {
@@ -328,7 +331,8 @@ it('records a streamed CSV run and digests exactly the bytes sent', function () 
     expect($run->format)->toBe('csv');
     expect($run->status)->toBe(ExportRunRecorder::STATUS_COMPLETED);
     expect($run->sha256)->toBe(hash('sha256', $raw));
-    expect(strtok($raw, "\n"))->toBe(implode(',', CsvWriter::HEADERS));
+    expect($raw)->toStartWith("\xEF\xBB\xBF");
+    expect(strtok(substr($raw, 3), "\n"))->toBe(implode(',', CsvWriter::HEADERS));
     // No stray output -- a deprecation notice or warning rendered into the stream would
     // corrupt the grid AND be certified by the digest.
     expect(csvParse($raw)[0])->toHaveCount(count(CsvWriter::HEADERS));

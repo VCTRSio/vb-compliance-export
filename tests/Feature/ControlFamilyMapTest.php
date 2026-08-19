@@ -29,8 +29,22 @@ it('detects a soft removal from a deleted_at transition even when untagged', fun
     // falls back to 'update'. A procedure-only rule would miss BOTH.
     expect(M::isSoftRemoval(['deleted_at' => null], ['deleted_at' => '2026-08-19 10:00:00'], null))
         ->toBeTrue();
-    expect(M::isSoftRemoval(['deleted_at' => null], ['deleted_at' => null], 'vault.admin.softDelete'))
-        ->toBeTrue();
+    // Tagged with no payload at all: the tag is all there is, so it stands.
+    expect(M::isSoftRemoval(null, null, 'vault.admin.softDelete'))->toBeTrue();
+});
+
+it('refuses a soft-delete tag the payload contradicts', function () {
+    // AuditContext::$procedure is a process-static that AuditObserver abandons on its
+    // early returns, so a stale `.admin.softDelete` tag can be consumed by the NEXT
+    // audited write. Trusting it filed a `create` as a 314.4(c)(6) record removal whose
+    // own value cell read `deleted_at: (null) -> (null)` — a wrong row in front of a
+    // regulator. The state overrules the tag.
+    expect(M::isSoftRemoval(null, ['id' => 'x', 'deleted_at' => null], 'inventory.admin.softDelete'))
+        ->toBeFalse();
+    expect(M::familyFor('inventory_vehicles', 'create', false))->toBe(M::CHANGE_MANAGEMENT);
+
+    // A payload with no deleted_at key at all cannot contradict the tag, so it stands.
+    expect(M::isSoftRemoval(null, ['id' => 'x'], 'inventory.admin.softDelete'))->toBeTrue();
 });
 
 it('does not treat a restore as a removal', function () {
@@ -107,6 +121,8 @@ it('exposes the override tables Task 5 needs for coverage state', function () {
     ]);
     expect(M::overrideTables(M::SERVICE_PROVIDER_OVERSIGHT))->toEqualCanonicalizing([
         'vendor_profiles', 'vendor_documents', 'vendor_credentials', 'vendor_onboarding',
+        // partner-hub is in-tree and enabled by default; its rooms carry vendor_id.
+        'partner_hub_rooms', 'partner_hub_action_items', 'partner_hub_releases',
     ]);
     // Action-derived families have no override tables; Task 5 relies on this to decide
     // that their source is always installed.
