@@ -3765,10 +3765,15 @@ final class ComplianceExportService
         $recorder = new ExportRunRecorder;
         $writer = new JsonBundleWriter(new RedactionPolicy($includeValues), $recorder);
 
-        $run = $recorder->begin($filters, $actorId, $matter, 'json', $includeValues);
-
+        // Every query that can fault runs BEFORE begin() opens the ledger row. A
+        // malformed filter reaching Postgres (a non-uuid actor id, say) would otherwise
+        // throw with the row already inserted, stranding a permanent chain-of-custody
+        // entry at 'running' for an export that emitted nothing -- and no reaper for
+        // stale running rows exists.
         $aggregate = $this->reader->aggregate($filters);
         $roster = $this->rosterReader->roster($filters->tenantType, $filters->tenantId);
+
+        $run = $recorder->begin($filters, $actorId, $matter, 'json', $includeValues);
         // Through coverageFor(), so the artifact's coverage block carries the same
         // access-controls overwrite the preview does.
         $coverage = $this->coverageFor($filters, $aggregate, $roster);
@@ -4304,6 +4309,44 @@ it('rejects a range whose end precedes its start', function () {
         ->assertStatus(422);
 });
 
+it('rejects a non-uuid actor id before opening a ledger row', function () {
+    // audit_events.actor_id is a Postgres uuid column, so any other string reaches
+    // whereIn() and raises SQLSTATE 22P02 -- a 500, and with begin() ahead of the query
+    // a permanent orphan run at 'running' for an export that emitted nothing.
+    $user = httpBootAs();
+
+    $this->actingAs($user)
+        ->getJson(httpUrl('export.json', httpBaseQuery().'&actorId[]=not-a-uuid'))
+        ->assertStatus(422);
+
+    expect(ExportRun::query()->count())->toBe(0);
+});
+
+it('rejects a control character in the matter label', function () {
+    // A NUL survives trim() (stripped only at the ends) and passes string|min|max, then
+    // streams bytes, makes finish() throw on the outbox payload -- so the delivered
+    // artifact says "complete": true with NO digest -- and PDO truncates the bound
+    // parameter at the NUL, so the ledger's stated purpose silently differs from the
+    // one in the artifact header.
+    $user = httpBootAs();
+
+    $this->actingAs($user)
+        ->getJson(httpUrl('export.json', '?from=2026-01-01&to=2026-12-31&matter=abc%00def'))
+        ->assertStatus(422);
+
+    expect(ExportRun::query()->count())->toBe(0);
+});
+
+it('rejects an associative filter array', function () {
+    // Caught only by the InvalidArgumentException handler: ExportFilters'
+    // array_is_list() guard has no validation rule above it.
+    $user = httpBootAs();
+
+    $this->actingAs($user)
+        ->getJson(httpUrl('coverage', httpBaseQuery().'&family[k]=change_management'))
+        ->assertStatus(422);
+});
+
 it('requires a matter label so every extract has a stated purpose', function () {
     actingAsTenantUser(permissions: ['vb-compliance-export.exports.run.rooftop']);
 
@@ -4446,6 +4489,15 @@ class ExportsController
 {
     private const VALUES_PERMISSION = 'vb-compliance-export.values.include.rooftop';
 
+    /**
+     * Shared with ExportRunRecorder::begin()'s own guard. The controller is stricter;
+     * the two must move together, so the literal lives here rather than twice.
+     */
+    private const MATTER_MIN_LENGTH = 3;
+
+    /** No C0/C7F control characters in any free-text input that reaches the artifact. */
+    private const NO_CONTROL_CHARS = 'regex:/^[^\x00-\x1F\x7F]+$/';
+
     public function __construct(private readonly ComplianceExportService $service) {}
 
     public function filters(Request $request): JsonResponse
@@ -4526,11 +4578,15 @@ class ExportsController
             'from' => ['required', 'date'],
             'to' => ['required', 'date'],
             'actorId' => ['sometimes', 'array'],
-            'actorId.*' => ['string', 'min:1'],
+            // uuid, not just string: audit_events.actor_id is a Postgres uuid column,
+            // so any other string reaches whereIn() and raises SQLSTATE 22P02 -- a 500
+            // AND, because begin() opens the ledger row first, a permanent orphan run
+            // at status='running' for an export that emitted nothing.
+            'actorId.*' => ['string', 'uuid'],
             'action' => ['sometimes', 'array'],
-            'action.*' => ['string', 'min:1'],
+            'action.*' => ['string', 'min:1', self::NO_CONTROL_CHARS],
             'resourceType' => ['sometimes', 'array'],
-            'resourceType.*' => ['string', 'min:1'],
+            'resourceType.*' => ['string', 'min:1', self::NO_CONTROL_CHARS],
             'family' => ['sometimes', 'array'],
             // Constrained to rowFamilies(): access_controls is a memberships snapshot
             // and activity_monitoring a derived cross-cut, so neither can filter rows
@@ -4546,7 +4602,17 @@ class ExportsController
             // places -- this rule and ExportRunRecorder::begin() -- and they must move
             // together.
             $request->merge(['matter' => trim((string) $request->input('matter'))]);
-            $rules['matter'] = ['required', 'string', 'min:3', 'max:255'];
+            $rules['matter'] = [
+                'required', 'string',
+                'min:'.self::MATTER_MIN_LENGTH, 'max:255',
+                // A NUL survives trim() (it is stripped only at the ends) and passes
+                // string|min|max, then streams bytes, makes finish() throw when the
+                // outbox payload is written -- so the delivered artifact says
+                // "complete": true with NO digest -- and PDO truncates the bound
+                // parameter at the NUL, so the ledger's stated purpose silently differs
+                // from the one in the artifact header.
+                self::NO_CONTROL_CHARS,
+            ];
         }
 
         $data = $request->validate($rules);

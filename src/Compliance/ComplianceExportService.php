@@ -105,10 +105,15 @@ final class ComplianceExportService
         $recorder = new ExportRunRecorder;
         $writer = new JsonBundleWriter(new RedactionPolicy($includeValues), $recorder);
 
-        $run = $recorder->begin($filters, $actorId, $matter, 'json', $includeValues);
-
+        // Every query that can fault runs BEFORE begin() opens the ledger row. A
+        // malformed filter reaching Postgres (a non-uuid actor id, say) would otherwise
+        // throw with the row already inserted, stranding a permanent chain-of-custody
+        // entry at 'running' for an export that emitted nothing -- and no reaper for
+        // stale running rows exists.
         $aggregate = $this->reader->aggregate($filters);
         $roster = $this->rosterReader->roster($filters->tenantType, $filters->tenantId);
+
+        $run = $recorder->begin($filters, $actorId, $matter, 'json', $includeValues);
         // Through coverageFor(), so the artifact's coverage block carries the same
         // access-controls overwrite the preview does. Calling the reporter directly
         // here is what made one document contradict itself.

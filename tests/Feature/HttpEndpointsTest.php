@@ -241,6 +241,44 @@ it('rejects a range whose end precedes its start', function () {
     expect(ExportRun::query()->count())->toBe(0);
 });
 
+it('rejects a non-uuid actor id before opening a ledger row', function () {
+    // audit_events.actor_id is a Postgres uuid column, so any other string reaches
+    // whereIn() and raises SQLSTATE 22P02 -- a 500, and with begin() ahead of the query
+    // a permanent orphan run at 'running' for an export that emitted nothing.
+    $user = httpBootAs();
+
+    $this->actingAs($user)
+        ->getJson(httpUrl('export.json', httpBaseQuery().'&actorId[]=not-a-uuid'))
+        ->assertStatus(422);
+
+    expect(ExportRun::query()->count())->toBe(0);
+});
+
+it('rejects a control character in the matter label', function () {
+    // A NUL survives trim() (stripped only at the ends) and passes string|min|max, then
+    // streams bytes, makes finish() throw on the outbox payload -- so the delivered
+    // artifact says "complete": true with NO digest -- and PDO truncates the bound
+    // parameter at the NUL, so the ledger's stated purpose silently differs from the
+    // one in the artifact header.
+    $user = httpBootAs();
+
+    $this->actingAs($user)
+        ->getJson(httpUrl('export.json', '?from=2026-01-01&to=2026-12-31&matter=abc%00def'))
+        ->assertStatus(422);
+
+    expect(ExportRun::query()->count())->toBe(0);
+});
+
+it('rejects an associative filter array', function () {
+    // Caught only by the InvalidArgumentException handler: ExportFilters'
+    // array_is_list() guard has no validation rule above it.
+    $user = httpBootAs();
+
+    $this->actingAs($user)
+        ->getJson(httpUrl('coverage', httpBaseQuery().'&family[k]=change_management'))
+        ->assertStatus(422);
+});
+
 it('requires a matter label so every extract has a stated purpose', function () {
     $user = httpBootAs();
 
