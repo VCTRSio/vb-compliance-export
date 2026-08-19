@@ -1423,7 +1423,9 @@ declare(strict_types=1);
 
 use App\Models\AuditEvent;
 use Illuminate\Support\Str;
+use Carbon\Carbon;
 use Vctrs\Plugins\VbComplianceExport\Compliance\AuditEventReader;
+use Vctrs\Plugins\VbComplianceExport\Compliance\ControlFamilyMap;
 use Vctrs\Plugins\VbComplianceExport\Compliance\ExportFilters;
 
 /**
@@ -1464,6 +1466,7 @@ function filters(array $overrides = []): ExportFilters
         $overrides['actorIds'] ?? [],
         $overrides['actions'] ?? [],
         $overrides['resourceTypes'] ?? [],
+        $overrides['families'] ?? [],
     );
 }
 
@@ -1575,6 +1578,68 @@ it('flags soft removals in the aggregate so coverage counts match the streamed e
     expect(collect($agg)->where('is_soft_removal', false)->sum('total'))->toBe(2);
 });
 
+it('does not drop rows when timestamps carry microseconds', function () {
+    // audit_events.created_at is filled by now() at microsecond precision, but Laravel
+    // binds a Carbon through Grammar::getDateFormat() = 'Y-m-d H:i:s'. A truncated
+    // cursor excludes every not-yet-emitted row in the same second, silently, while
+    // aggregate() still counts them -- COVERAGE then contradicts the event listing.
+    foreach (['a', 'b', 'c', 'd', 'e'] as $i => $suffix) {
+        auditRow(['resource_id' => $suffix, 'created_at' => '2026-06-15 12:00:00.'.str_pad((string) ($i + 1), 6, '0')]);
+    }
+
+    $rows = iterator_to_array((new AuditEventReader)->stream(filters(), 2));
+
+    expect($rows)->toHaveCount(5);
+    expect(collect($rows)->pluck('resource_id')->unique())->toHaveCount(5);
+    expect(collect((new AuditEventReader)->aggregate(filters()))->sum('total'))->toBe(5);
+});
+
+it('rejects an inverted range rather than exporting nothing', function () {
+    // An inverted range returns zero rows, and the pipeline would then sign and ledger
+    // an empty artifact reading as "no activity in this period".
+    expect(fn () => filters(['from' => '2026-12-31 00:00:00', 'to' => '2026-01-01 00:00:00']))
+        ->toThrow(InvalidArgumentException::class);
+});
+
+it('rejects a non-string filter element', function () {
+    // These reach whereIn(), and Grammar::parameter() inlines an Expression rather
+    // than binding it -- a non-string element is an injection path.
+    expect(fn () => new ExportFilters(
+        'rooftop', '11111111-1111-1111-1111-111111111111',
+        Carbon::parse('2026-01-01'), Carbon::parse('2026-12-31'),
+        [new Illuminate\Database\Query\Expression('1=1')],
+    ))->toThrow(InvalidArgumentException::class);
+
+    expect(fn () => new ExportFilters(
+        'rooftop', '11111111-1111-1111-1111-111111111111',
+        Carbon::parse('2026-01-01'), Carbon::parse('2026-12-31'),
+        [], [], [], ['not_a_real_family'],
+    ))->toThrow(InvalidArgumentException::class);
+});
+
+it('filters both the stream and the aggregate by control family', function () {
+    // Applied in the reader so the counts and the events share one definition. Split
+    // across reader and consumer, they drift and the artifact contradicts itself.
+    auditRow();                                            // update -> change_management
+    auditRow(['action' => 'delete', 'resource_id' => 'x']); // delete -> secure_disposal
+
+    $only = filters(['families' => [ControlFamilyMap::SECURE_DISPOSAL]]);
+
+    expect(iterator_to_array((new AuditEventReader)->stream($only)))->toHaveCount(1);
+    expect(collect((new AuditEventReader)->aggregate($only))->sum('total'))->toBe(1);
+});
+
+it('offers facets from the whole range, not narrowed by the filters they populate', function () {
+    // Otherwise picking action=delete and round-tripping makes 'delete' the only
+    // action the UI will ever offer again.
+    auditRow();
+    auditRow(['action' => 'delete', 'resource_id' => 'x']);
+
+    $facets = (new AuditEventReader)->facets(filters(['actions' => ['delete']]));
+
+    expect($facets['actions'])->toEqualCanonicalizing(['update', 'delete']);
+});
+
 it('offers distinct facet values for the filter UI', function () {
     auditRow();
     auditRow(['action' => 'delete', 'resource_type' => 'vendor_profiles']);
@@ -1602,9 +1667,10 @@ declare(strict_types=1);
 namespace Vctrs\Plugins\VbComplianceExport\Compliance;
 
 use Carbon\CarbonInterface;
+use InvalidArgumentException;
 
 /**
- * Immutable, already-validated export scope. Constructing one of these is the
+ * Immutable, validated export scope. Constructing one of these is the
  * boundary between untrusted request input and the query layer -- controllers
  * validate, then build this, and nothing downstream re-checks.
  */
@@ -1625,7 +1691,60 @@ final class ExportFilters
         public readonly array $actions = [],
         public readonly array $resourceTypes = [],
         public readonly array $families = [],
-    ) {}
+    ) {
+        // The docblock above promises callers this object is already validated, so it
+        // has to be true HERE rather than only in the controller. Jobs, console
+        // commands and tests construct this directly without passing through a
+        // FormRequest.
+        //
+        // An inverted range is the dangerous one: it yields zero rows, and the pipeline
+        // then signs and ledgers an empty artifact that READS AS "no activity in this
+        // period". A false negative in a legal document, with nothing visibly wrong.
+        if ($from->greaterThan($to)) {
+            throw new InvalidArgumentException(
+                'Export range is inverted: from must not be later than to.',
+            );
+        }
+
+        // Every list must be a list of non-empty strings. These reach whereIn(), and
+        // Grammar::parameter() INLINES an Expression instead of binding it -- so a
+        // non-string element is an injection path, not merely a type error. actor_id
+        // is uuid and tenant_type is an enum, so a stray value also surfaces as a raw
+        // Postgres cast error rather than a clean rejection.
+        foreach ([
+            'actorIds' => $actorIds,
+            'actions' => $actions,
+            'resourceTypes' => $resourceTypes,
+            'families' => $families,
+        ] as $name => $list) {
+            if (! array_is_list($list)) {
+                throw new InvalidArgumentException("{$name} must be a list.");
+            }
+
+            foreach ($list as $value) {
+                if (! is_string($value) || $value === '') {
+                    throw new InvalidArgumentException("{$name} must contain only non-empty strings.");
+                }
+            }
+        }
+
+        $unknown = array_diff($families, ControlFamilyMap::families());
+        if ($unknown !== []) {
+            throw new InvalidArgumentException(
+                'Unknown control families: '.implode(', ', $unknown),
+            );
+        }
+    }
+
+    /**
+     * The same scope with the three list filters cleared, keeping tenant and range.
+     * Used to build filter facets, which must offer the whole range's options rather
+     * than only those matching the filters already applied.
+     */
+    public function withoutListFilters(): self
+    {
+        return new self($this->tenantType, $this->tenantId, $this->from, $this->to);
+    }
 
     /**
      * Recorded verbatim on the ledger row, so a disputed artifact can be
@@ -1692,6 +1811,10 @@ final class AuditEventReader
      */
     public function stream(ExportFilters $f, int $batchSize = 500): Generator
     {
+        // limit(0) is honoured by Postgres, so an unguarded 0 yields a silent empty
+        // export rather than an error.
+        $batchSize = max(1, $batchSize);
+
         $lastCreatedAt = null;
         $lastId = null;
 
@@ -1718,11 +1841,25 @@ final class AuditEventReader
             }
 
             foreach ($batch as $row) {
-                yield $row;
+                if ($this->matchesFamily($f, $row->resource_type, (string) $row->action,
+                    ControlFamilyMap::isSoftRemoval($row->before_json, $row->after_json, $row->procedure))) {
+                    yield $row;
+                }
             }
 
             $last = $batch->last();
-            $lastCreatedAt = $last->created_at;
+            // Bind the cursor as a MICROSECOND string, never as a Carbon.
+            //
+            // Laravel runs every DateTimeInterface binding through
+            // Grammar::getDateFormat() = 'Y-m-d H:i:s', which truncates the fraction.
+            // audit_events.created_at is `timestamp` filled by now(), so it carries
+            // microseconds -- and a truncated cursor excludes every not-yet-emitted row
+            // in that same second: they are all GREATER than the truncated value, so
+            // `created_at <` skips them, and `created_at =` never matches because their
+            // fractions are non-zero. The rows are dropped silently and the stream
+            // terminates looking healthy, while aggregate() (which has no cursor) still
+            // counts them -- COVERAGE then contradicts the event listing.
+            $lastCreatedAt = $last->created_at->format('Y-m-d H:i:s.u');
             $lastId = $last->id;
 
             if ($batch->count() < $batchSize) {
@@ -1774,6 +1911,15 @@ final class AuditEventReader
                 'is_soft_removal' => (bool) $r->is_soft_removal,
                 'total' => (int) $r->total,
             ])
+            // The family filter is applied HERE as well as in stream(), through the
+            // same ControlFamilyMap call. Applying it in a consumer instead would let
+            // the counts (unfiltered) drift from the event listing (filtered) -- the
+            // artifact would then contradict itself, which is the whole failure mode
+            // this plugin exists to avoid.
+            ->filter(fn (array $r): bool => $this->matchesFamily(
+                $f, $r['resource_type'], $r['action'], $r['is_soft_removal'],
+            ))
+            ->values()
             ->all();
     }
 
@@ -1785,7 +1931,10 @@ final class AuditEventReader
      */
     public function facets(ExportFilters $f): array
     {
-        $rows = $this->aggregate($f);
+        // Offer options from the tenant + range only. Narrowing the facets by the very
+        // filters they populate is a one-way ratchet: pick action=delete, round-trip,
+        // and 'delete' becomes the only action the UI will ever offer again.
+        $rows = $this->aggregate($f->withoutListFilters());
 
         $pluck = static fn (string $key): array => array_values(array_unique(array_filter(
             array_map(static fn (array $r) => $r[$key], $rows),
@@ -1800,6 +1949,27 @@ final class AuditEventReader
     }
 
     /**
+     * Is this row inside the requested control families? An empty families list means
+     * "no family filter", not "no families".
+     */
+    private function matchesFamily(
+        ExportFilters $f,
+        ?string $resourceType,
+        string $action,
+        bool $isSoftRemoval,
+    ): bool {
+        if ($f->families === []) {
+            return true;
+        }
+
+        return in_array(
+            ControlFamilyMap::familyFor($resourceType, $action, $isSoftRemoval),
+            $f->families,
+            true,
+        );
+    }
+
+    /**
      * The single scoping choke-point. Every read above goes through it, so the tenant
      * predicate and the range cannot drift apart between methods.
      */
@@ -1808,8 +1978,10 @@ final class AuditEventReader
         $query = AuditEvent::query()
             ->where('tenant_type', $f->tenantType)
             ->where('tenant_id', $f->tenantId)
-            ->where('created_at', '>=', $f->from)
-            ->where('created_at', '<=', $f->to);
+            // Same microsecond-truncation trap as the cursor: a controller passing
+            // ->endOfDay() (23:59:59.999999) would otherwise lose that final second.
+            ->where('created_at', '>=', $f->from->format('Y-m-d H:i:s.u'))
+            ->where('created_at', '<=', $f->to->format('Y-m-d H:i:s.u'));
 
         if ($f->actorIds !== []) {
             $query->whereIn('actor_id', $f->actorIds);
