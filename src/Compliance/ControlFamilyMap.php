@@ -85,7 +85,7 @@ final class ControlFamilyMap
         ],
         self::PERSONNEL_TRAINING => [
             // Deliberately NOT "security awareness training": StaffHubTrainingRecord's
-            // training_type enum is onboarding/oem_cert/compliance/product/safety/custom,
+            // training_type values the staff-hub form allows are onboarding/oem_cert/compliance/product/safety/custom (a controller validation rule, not a column constraint -- StaffDirectory writes 'platform_training'),
             // mostly not infosec training, and this map has no field-level granularity
             // to filter. Claiming security awareness would overclaim to a regulator.
             'label' => 'Personnel and training',
@@ -157,7 +157,14 @@ final class ControlFamilyMap
      * so the platform's PRIMARY removal mechanism audits as action='update' and is
      * otherwise indistinguishable from an ordinary edit.
      *
-     * Detection is by STATE TRANSITION first, procedure tag second. The admin
+     * Detection reads the PROCEDURE TAG first, but the payload STATE OVERRULES it:
+     * a tagged event whose `after` explicitly carries deleted_at => null is refused,
+     * because a stale process-static tag would otherwise file a create as a removal.
+     * A payload with no deleted_at key cannot contradict the tag, so that still
+     * stands. Both orders are NOT equivalent -- for a tagged event whose before and
+     * after both carry deleted_at: null this returns false, and a state-first reading
+     * would return true. AuditEventReader::SOFT_REMOVAL_SQL mirrors this exactly and
+     * the two must stay in lockstep. The admin
      * controllers do tag `<prefix>.admin.softDelete`, the two exceptions fail differently:
      * VaultApiController:542 tags 'vault.delete' (a real tag that does not match the
      * admin pattern) and vb-oem-cert CertificationController:298 tags nothing at all,

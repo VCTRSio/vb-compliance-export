@@ -260,9 +260,16 @@ it('marks activity monitoring as a cross-cut so its count is not summed', functi
     expect(familyState($report, M::CHANGE_MANAGEMENT)['crossCut'])->toBeFalse();
 });
 
-it('discloses that training records are audited on creation only', function () {
-    expect(familyState((new C)->report([]), M::PERSONNEL_TRAINING)['caveat'])
-        ->toContain('ON CREATION ONLY');
+it('discloses both training-record audit gaps', function () {
+    // Two distinct gaps, and the caveat must not assert entry is evidenced: staff-hub
+    // screen entries audit on creation only, and a completion recorded automatically by
+    // the training module writes no audit event at all — and upserts, so a second
+    // completion silently rewrites the first.
+    $caveat = familyState((new C)->report([]), M::PERSONNEL_TRAINING)['caveat'];
+
+    expect($caveat)->toContain('only on creation');
+    expect($caveat)->toContain('NO audit event at all');
+    expect($caveat)->toContain('evidences neither');
 });
 
 it('distinguishes secure disposal from record removal in its caveats', function () {

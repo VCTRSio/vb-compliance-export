@@ -28,7 +28,7 @@ documentation pass, and the numbers are identical across both runs.
 
 | Gate | Command | Result |
 |---|---|---|
-| Pest, whole suite | `bash scripts/test-in-app.sh` | **156 passed, 559 assertions**, 23.8s, exit 0 |
+| Pest, whole suite | `bash scripts/test-in-app.sh` | **156 passed, 561 assertions**, 23.8s, exit 0 |
 | Plugin lint | `php tools/plugin-lint.php` | **clean — no violations**, exit 0 |
 | Vitest | `npm run test` | **24 passed** (1 file), 1.52s |
 | Build | `npm run build` | **clean** — 55 modules, `dist/entry.js` 92.24 kB (gzip 27.68 kB) |
@@ -43,7 +43,9 @@ confirmed the pin on this run:
 
 History of the counts, so a future drift is legible: 154 / 548 through Task 11; 154 / 550 after
 Task 12 added the `manifest.ui.entry` assertion (§5); 155 / 555 after the final-review fixes
-added a soft-removal-refusal case and CSV BOM coverage.
+added a soft-removal-refusal case and CSV BOM coverage; 156 / 561 after the documentation pass
+surfaced the SQL-mirror defect, which was fixed in `4b9b99c` with an agreement test covering a
+procedure tag contradicted by its payload.
 
 ## 2. Core firewall proof
 
@@ -412,6 +414,25 @@ table.
 - **The CSV escape rationale was wrong in the docs** — the trailing-backslash story was the
   mild case, not the corruption. Corrected in `CsvWriter`'s docblock, the README and §6 above.
   The argument itself was always right.
+
+- **`ExportRunRecorder::finish()` updates the ledger, then announces the feed event.** They share
+  one transaction, but a listener that throws would leave a certified run with no feed entry —
+  defeating the "a bulk PII extract is never invisible to other admins" requirement. No listener
+  runs in-request today (`OutboxDispatcher` intercepts and writes one outbox row), so this is
+  latent.
+- **The CSV drops `before_absent` / `after_absent`.** `(null)` in its `values` column therefore
+  means "null OR not present" — a fourth CSV loss alongside the coverage section, the roster and
+  run identity. The JSON bundle keeps all four keys; a reviewer who needs the distinction must
+  read the bundle.
+- **On a create or delete, an allowlisted field's `values` entry carries `null` on the
+  non-existent side**, indistinguishable from a real SQL NULL without reading the action verb.
+- **Fixture trap for the next test author.** `AuditEvent::forceFill()` round-trips `created_at`
+  through Eloquent's date cast at `'Y-m-d H:i:s'`, so a sub-second fixture lands TRUNCATED.
+  `auditRow()` restamps through the query builder. This is the trap that hid the keyset
+  microsecond bug, and a test written without it can pass against the bug it exists to catch.
+- **`filters_json` is a `text` column with an array cast**, so runs cannot be filtered by anything
+  inside it without a real column. And the entire static gate is `plugin-lint` plus Pest — no
+  Pint, PHPStan or Rector ships with this plugin.
 
 ## 8. Release steps — LEFT UNEXECUTED
 
