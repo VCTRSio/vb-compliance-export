@@ -2527,14 +2527,20 @@ final class CoverageReporter
      */
     private function reachableUnderFilters(string $family, ExportFilters $filters): bool
     {
-        if ($filters->families !== [] && ! in_array($family, $filters->families, true)) {
-            return false;
-        }
-
-        // Access controls is a memberships SNAPSHOT, not an event stream, so an action
-        // filter cannot narrow it. Marking it excluded would contradict Task 7, which
-        // overwrites the row with the roster size -- a non-zero count sitting beside a
-        // state saying the scope excluded it.
+        // THE TWO NON-ROW FAMILIES ARE ANSWERED FIRST, BEFORE THE MEMBERSHIP TEST.
+        //
+        // Ordering is load-bearing, not style. ExportFilters rejects both of these as
+        // filter VALUES (familyFor() can never return either, so filtering on one
+        // emptied the aggregate by construction) -- which means neither can ever appear
+        // in $filters->families, and a plain membership test therefore answers "not
+        // listed, so excluded" for both under ANY families filter. That is the same
+        // false exclusion the action-filter bug produced, just reached from the other
+        // side, and a false exclusion hides a genuine gap: the worse of the two errors.
+        //
+        // Access controls is a memberships SNAPSHOT, not an event stream, so neither an
+        // action nor a family filter narrows it. Marking it excluded would also
+        // contradict Task 7, which overwrites the row with the roster size -- a non-zero
+        // count sitting beside a state saying the scope excluded it.
         if ($family === ControlFamilyMap::ACCESS_CONTROLS) {
             return true;
         }
@@ -2542,9 +2548,10 @@ final class CoverageReporter
         // Activity monitoring is a CROSS-CUT: familyFor() never returns it, but its
         // count sums every admitted row. Asking "can familyFor() return it?" answered
         // no under any action filter, so it reported excluded_by_filter while
-        // create/update rows were feeding its count -- a false exclusion, which hides a
-        // genuine gap and is the worse of the two errors. It is reachable whenever ANY
-        // row family is.
+        // create/update rows were feeding its count. It is reachable whenever ANY row
+        // family is -- and delegating to those row families applies both the action and
+        // the family filter correctly, which a membership test on the cross-cut's own
+        // key cannot do.
         if ($family === ControlFamilyMap::ACTIVITY_MONITORING) {
             foreach (ControlFamilyMap::rowFamilies() as $rowFamily) {
                 if ($this->reachableUnderFilters($rowFamily, $filters)) {
@@ -2552,6 +2559,10 @@ final class CoverageReporter
                 }
             }
 
+            return false;
+        }
+
+        if ($filters->families !== [] && ! in_array($family, $filters->families, true)) {
             return false;
         }
 
