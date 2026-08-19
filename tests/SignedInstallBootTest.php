@@ -52,6 +52,19 @@ it('installs the signed vb-compliance-export and boots its server code', functio
     // Migrations ran: the first declared model's table exists.
     expect(Schema::hasTable('vb_compliance_export_runs'))->toBeTrue();
 
+    // The installed tree actually carries the file manifest.ui.entry points at.
+    //
+    // pluginZip() ships dist/ if it exists and silently omits it if it does not, and
+    // dist/ is gitignored — so without this assertion a green harness run could
+    // install a plugin whose declared ESM entry is simply absent from the artifact,
+    // and every server-side assertion above would still pass. scripts/build-zip.sh
+    // guards the release path the same way; this guards the test path.
+    $manifest = json_decode((string) file_get_contents(pluginSrc().'/manifest.json'), true);
+    $entry = $manifest['ui']['entry'] ?? null;
+    expect($entry)->toBeString();
+    expect(File::exists(storage_path('app/plugins/vb-compliance-export/'.$entry)))
+        ->toBeTrue("manifest.ui.entry '{$entry}' is missing from the installed artifact — run `npm run build` before the harness");
+
     // No widgets declared in plugin.spec.json, so there is no resolver to assert.
 
     // TODO: once src/routes.php declares a real endpoint (see its commented
