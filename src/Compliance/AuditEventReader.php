@@ -105,7 +105,24 @@ final class AuditEventReader
      */
     private const SOFT_REMOVAL_SQL = <<<'SQL'
         (
-          procedure LIKE '%.admin.softDelete'
+          (
+            procedure LIKE '%.admin.softDelete'
+            -- The tag is a HINT the payload state can OVERRULE, mirroring
+            -- ControlFamilyMap::isSoftRemoval(). A stale process-static tag consumed by
+            -- the next audited write would otherwise be counted here as a removal while
+            -- the event listing files it as change management -- the same document
+            -- contradicting itself, which is exactly what this mirrored predicate
+            -- exists to prevent.
+            --
+            -- jsonb_exists(), not the `?` operator: `?` collides with PDO placeholders.
+            -- It is what distinguishes an absent deleted_at key (cannot contradict the
+            -- tag) from one explicitly set to null (does).
+            AND NOT (
+              after_json IS NOT NULL
+              AND jsonb_exists(after_json, 'deleted_at')
+              AND after_json->>'deleted_at' IS NULL
+            )
+          )
           OR (
             before_json->>'deleted_at' IS NULL
             AND after_json->>'deleted_at' IS NOT NULL

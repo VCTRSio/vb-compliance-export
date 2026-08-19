@@ -148,6 +148,37 @@ it('excludes null-tenant rows from the aggregate too', function () {
     expect(collect((new AuditEventReader)->aggregate(filters()))->sum('total'))->toBe(1);
 });
 
+it('agrees with the PHP predicate when a stale tag contradicts the payload', function () {
+    // The SQL is a MIRROR of ControlFamilyMap::isSoftRemoval(). If it counts a
+    // stale-tagged create as a removal while the PHP files it as change management,
+    // COVERAGE and the event listing contradict each other inside one document — and a
+    // families=[record_removal] filter counts a row it never lists.
+    auditRow([
+        'resource_id' => 'stale',
+        'action' => 'create',
+        'procedure' => 'inventory.admin.softDelete',
+        'before_json' => null,
+        'after_json' => ['id' => 'veh-9', 'deleted_at' => null],
+    ]);
+    auditRow([ // tagged with no deleted_at key at all — cannot contradict, still a removal
+        'resource_id' => 'tagged',
+        'procedure' => 'inventory.admin.softDelete',
+        'before_json' => null,
+        'after_json' => ['id' => 'veh-8'],
+    ]);
+
+    $agg = (new AuditEventReader)->aggregate(filters());
+
+    expect(collect($agg)->where('is_soft_removal', true)->sum('total'))->toBe(1);
+    expect(collect($agg)->where('is_soft_removal', false)->sum('total'))->toBe(1);
+
+    // And the PHP predicate says the same about each payload.
+    expect(ControlFamilyMap::isSoftRemoval(null, ['id' => 'veh-9', 'deleted_at' => null], 'inventory.admin.softDelete'))
+        ->toBeFalse();
+    expect(ControlFamilyMap::isSoftRemoval(null, ['id' => 'veh-8'], 'inventory.admin.softDelete'))
+        ->toBeTrue();
+});
+
 it('flags soft removals in the aggregate so coverage counts match the streamed events', function () {
     // The SQL predicate must agree with ControlFamilyMap::isSoftRemoval(). If it does
     // not, the COVERAGE section contradicts the event listing in the same document.
