@@ -36,7 +36,7 @@ it('protects the ledger table with fail-closed FORCE row level security', functi
     $table = 'vb_compliance_export_runs';
 
     $flags = DB::selectOne(
-        'SELECT relrowsecurity, relforcerowsecurity FROM pg_class WHERE relname = ?',
+        'SELECT relrowsecurity, relforcerowsecurity FROM pg_class WHERE relname = ? AND relnamespace = \'public\'::regnamespace',
         [$table],
     );
 
@@ -50,7 +50,7 @@ it('protects the ledger table with fail-closed FORCE row level security', functi
         'SELECT polname, pg_get_expr(polqual, polrelid) AS predicate
            FROM pg_policy
            JOIN pg_class ON pg_class.oid = pg_policy.polrelid
-          WHERE relname = ?',
+          WHERE relname = ? AND relnamespace = \'public\'::regnamespace',
         [$table],
     );
 
@@ -96,7 +96,7 @@ it('leaves the ledger table owned by postgres wherever the role can be reassigne
     )->able;
 
     $owner = DB::selectOne(
-        "SELECT pg_get_userbyid(relowner) AS owner FROM pg_class WHERE relname = 'vb_compliance_export_runs'",
+        "SELECT pg_get_userbyid(relowner) AS owner FROM pg_class WHERE relname = 'vb_compliance_export_runs' AND relnamespace = 'public'::regnamespace",
     )->owner;
 
     if ($canReassign) {
@@ -105,7 +105,7 @@ it('leaves the ledger table owned by postgres wherever the role can be reassigne
         // Ownership hardening was skipped by design. The fail-closed guarantee
         // that actually protects tenants must still hold.
         $flags = DB::selectOne(
-            'SELECT relrowsecurity, relforcerowsecurity FROM pg_class WHERE relname = ?',
+            'SELECT relrowsecurity, relforcerowsecurity FROM pg_class WHERE relname = ? AND relnamespace = \'public\'::regnamespace',
             [$table],
         );
 
@@ -133,9 +133,9 @@ it('grants the app_user runtime role DML on the ledger table', function () {
     )->present;
 
     if (! $roleExists) {
-        expect($roleExists)->toBeFalse(); // nothing to grant to on this substrate
-
-        return;
+        // Skipped, not passed. A tautological assertion here would report GREEN on a
+        // guardrail element that was never actually checked.
+        test()->markTestSkipped('No app_user role on this substrate; nothing to grant to.');
     }
 
     $privs = DB::selectOne(
@@ -160,7 +160,7 @@ it('grants the app_user runtime role DML on the ledger table', function () {
     // and ALTER TABLE … NO FORCE on its own table, which would undo everything
     // the first test just asserted.
     $owner = DB::selectOne(
-        "SELECT pg_get_userbyid(relowner) AS owner FROM pg_class WHERE relname = 'vb_compliance_export_runs'",
+        "SELECT pg_get_userbyid(relowner) AS owner FROM pg_class WHERE relname = 'vb_compliance_export_runs' AND relnamespace = 'public'::regnamespace",
     )->owner;
 
     expect($owner)->not->toBe('app_user');
@@ -174,18 +174,20 @@ it('carries its own guarded app_user grant in the migration source', function ()
     // such baseline, and the migration's own GRANT is the only thing standing between
     // app_user and a table it cannot query. Asserted on the source, because that is
     // the only place the difference is visible from this harness.
-    $migration = glob(__DIR__.'/../../database/migrations/*_create_vb_compliance_export_runs_table.php')[0]
-        ?? glob(dirname(__DIR__, 2).'/database/migrations/*_create_vb_compliance_export_runs_table.php')[0]
-        ?? null;
+    // pluginSrc() is the harness's own accessor for the mounted plugin root; hard-coding
+    // /plugin-src would couple this test to one harness layout.
+    $matches = glob(pluginSrc().'/database/migrations/*_create_vb_compliance_export_runs_table.php');
+    expect($matches)->not->toBeEmpty();
 
-    if ($migration === null) {
-        $migration = glob('/plugin-src/database/migrations/*_create_vb_compliance_export_runs_table.php')[0] ?? null;
-    }
+    $sql = file_get_contents($matches[0]);
 
-    expect($migration)->not->toBeNull();
-
-    $sql = file_get_contents($migration);
-
-    expect($sql)->toContain("rolname = 'app_user'");
-    expect($sql)->toContain('GRANT SELECT, INSERT, UPDATE, DELETE ON public.');
+    // One regex over the whole block, not three independent substrings: a migration
+    // with the pg_roles guard around one statement and the GRANT somewhere else
+    // entirely would satisfy separate toContain() checks while granting nothing under
+    // the guard. This assertion is the ONLY cover for the migration's own grant, so it
+    // has to pin the guard, the target table and the grantee together.
+    expect($sql)->toMatch(
+        '/rolname\s*=\s*\x27app_user\x27.*?GRANT\s+SELECT,\s*INSERT,\s*UPDATE,\s*DELETE'
+        .'\s+ON\s+public\.\{\$t\}\s+TO\s+app_user/s',
+    );
 });

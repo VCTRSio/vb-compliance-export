@@ -4822,7 +4822,11 @@ it('carries its own guarded app_user grant in the migration source', function ()
 
 - [ ] **Step 2: Write the cross-tenant isolation test**
 
-Read the generated `tests/RlsIsolationTest.php` first and follow whatever connection helper it establishes for the `pgsql_app` / `app_user` connection. Extend it so that, on the RLS connection with `app.tenant_type`/`app.tenant_id` set to tenant A:
+No generated `tests/RlsIsolationTest.php` exists — write it from scratch, following `docs/test-harness-notes.md`, which records that NO shared `appdb()`/`setGuc()`/`clearGucs()` helper is reachable from a plugin test (they live at file scope inside core's own RLS tests) and reproduces the `function_exists`-guarded copies verbatim.
+
+**Seed on `pgsql_app` under `bypass_rls=1`, not on the owner connection.** `DatabaseTransactions` runs on `pgsql` and its writes are invisible across connections, so a fixture seeded there yields an empty result on the connection doing the asserting — the sketch below is illustrative of the assertion, not of the seeding. Clean rows up manually in `afterEach` for the same reason.
+
+On the RLS connection with `app.tenant_type`/`app.tenant_id` set to tenant A:
 
 ```php
 it('hides another tenant ledger row on the app_user connection', function () {
