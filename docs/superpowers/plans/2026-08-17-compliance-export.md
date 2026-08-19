@@ -310,9 +310,9 @@ it('routes a soft removal to record removal, not change management', function ()
 });
 
 it('detects a soft removal from a deleted_at transition even when untagged', function () {
-    // VaultApiController:542 and vb-oem-cert CertificationController:298 call
-    // softDeleteWithReason() WITHOUT tagging a procedure, so a procedure-only rule
-    // would silently miss vault removals and certification revocations.
+    // VaultApiController:542 tags 'vault.delete' (does not match the admin pattern)
+    // and vb-oem-cert CertificationController:298 tags nothing, so its procedure
+    // falls back to 'update'. A procedure-only rule would miss BOTH.
     expect(M::isSoftRemoval(['deleted_at' => null], ['deleted_at' => '2026-08-19 10:00:00'], null))
         ->toBeTrue();
     expect(M::isSoftRemoval(['deleted_at' => null], ['deleted_at' => null], 'vault.admin.softDelete'))
@@ -585,11 +585,11 @@ final class ControlFamilyMap
      * otherwise indistinguishable from an ordinary edit.
      *
      * Detection is by STATE TRANSITION first, procedure tag second. The admin
-     * controllers do tag `<prefix>.admin.softDelete`, but VaultApiController:542 and
-     * vb-oem-cert CertificationController:298 call softDeleteWithReason() untagged --
-     * a procedure-only rule would silently miss vault document removals and OEM
-     * certification revocations, which is exactly the kind of quiet undercount this
-     * plugin exists to avoid.
+     * controllers do tag `<prefix>.admin.softDelete`, the two exceptions fail differently:
+     * VaultApiController:542 tags 'vault.delete' (a real tag that does not match the
+     * admin pattern) and vb-oem-cert CertificationController:298 tags nothing at all,
+     * so its procedure falls back to 'update'. A procedure-only rule misses BOTH --
+     * exactly the kind of quiet undercount this plugin exists to avoid.
      *
      * Direction matters: restoreSoftDeleted() clears deleted_at, and a restore is not
      * a removal.

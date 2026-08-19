@@ -68,10 +68,19 @@ Read from the tree at `f7ad1f7`, not from memory. These findings constrain the w
    "customer information" the Safeguards Rule governs — has no observer, is absent from
    `config/audit.php`'s allowlist, and is not registered in `AuditableRegistry`. Access to and
    modification of customer records produce **no** audit rows.
-4. **Soft-delete infrastructure is thin.** 35 `deleted_at` columns exist in the schema, but
-   `Customer` is the only model using `SoftDeletes`. Deletion evidence must come from
-   `audit_events` rows with `action='delete'`, not from soft-delete state. The roadmap's
-   "audit log + soft-delete infrastructure" phrasing overstates the second half.
+4. **Soft delete is widespread — and invisible to a naive reading.** *(Corrected 2026-08-19
+   after Task 2's review; the original text here was wrong and is worth recording as a trap.)*
+   Grepping models for the `SoftDeletes` trait finds only `Customer`, which looks like thin
+   infrastructure. It is not: `App\Plugins\Concerns\AdminManageable::softDeleteWithReason()`
+   writes `deleted_at` **directly via `update()`**, without the trait, and has 12 call sites —
+   the generic admin delete for every `AdminManageable` resource, plus vault, OEM certification
+   revocation, loaner-fleet and warranty-recall. Because it is an `update()`, it fires Eloquent
+   `updated` and audits as **`action='update'`**, not `delete`. `AuditObserver::deleted()` fires
+   only on genuine hard deletes.
+
+   So the platform's *primary* removal mechanism is indistinguishable from an ordinary edit
+   unless you look at `deleted_at`. Any deletion claim built only on `action='delete'` reports a
+   handful of destructions as the whole removal picture. See §4's soft-delete rule.
 5. **`before_json` / `after_json` are unredacted.** `AuditObserver::write()` stores raw
    `$model->getAttributes()`. For `staff_hub_employees`, `vendor_credentials` or vault document
    rows that means identifiers, credentials and contact details. This is the security surface
@@ -152,10 +161,10 @@ platform emits is `create`, `update`, `delete`, `read`, `training.record` — no
    picture while hundreds of withdrawals sat in change management.
 
    **Detection is by state transition, not by procedure tag.** The admin controllers do tag
-   `<prefix>.admin.softDelete`, but `VaultApiController.php:542` and
-   `vb-oem-cert/.../CertificationController.php:298` call `softDeleteWithReason()` **untagged**,
-   so a procedure-only rule would silently miss vault document removals and certification
-   revocations. `ControlFamilyMap::isSoftRemoval()` therefore returns true when the procedure
+   `<prefix>.admin.softDelete`, but the two exceptions fail in *different* ways: `VaultApiController.php:542` tags
+   `vault.delete` — a real procedure that simply does not match the admin pattern — while
+   `vb-oem-cert/.../CertificationController.php:298` tags nothing at all, so its procedure
+   falls back to `'update'`. A procedure-only rule would silently miss both. `ControlFamilyMap::isSoftRemoval()` therefore returns true when the procedure
    ends in `.admin.softDelete` **or** `deleted_at` transitions from null to set. Direction
    matters: the reverse transition is `restoreSoftDeleted()`, which is not a removal.
 
