@@ -448,18 +448,8 @@ it('records the run and its digest over exactly the streamed bytes', function ()
     expect($run->sha256)->toBe(hash('sha256', $raw));
 });
 
-it('does not open a ledger row for a CSV export it cannot construct a writer for', function () {
-    // CsvWriter arrives in Task 8. Until then streamCsv() must fail BEFORE begin(),
-    // or every call leaves a permanent orphan row at 'running' for an export that
-    // never emitted a byte.
-    $before = ExportRun::query()->count();
-
-    expect(fn () => (new ComplianceExportService(
-        new AuditEventReader,
-        new CoverageReporter,
-        new MembershipRosterReader,
-    ))->streamCsv(bundleFilters(), bundleActor(), 'csv orphan check', false))
-        ->toThrow(Error::class);
-
-    expect(ExportRun::query()->count())->toBe($before);
-});
+// The Task 7 placeholder that asserted streamCsv() threw because CsvWriter did not yet
+// exist has been retired -- Task 8 landed the class, so it can no longer throw. The
+// invariant it stood in for (the writer is constructed BEFORE begin(), so a
+// construction failure cannot orphan a 'running' ledger row) is now exercised on the
+// live path by CsvWriterTest's streamed-run test.
