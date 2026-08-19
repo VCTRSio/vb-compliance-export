@@ -6,12 +6,12 @@
   "navLabel": "Compliance Export",
   "navIcon": "fileCheck",
   "description": "Export a scoped, attested change-control evidence package from the platform audit log, organised into FTC Safeguards Rule 314.4 control families, with a declared-coverage section stating what the platform does not log.",
-  "author": "Carmelo Santana",
+  "author": "VCTRS",
   "category": "compliance",
   "visibility": "marketplace",
   "publisher": {
     "org": "VCTRSio",
-    "keyId": "angusfox-ed25519-2026"
+    "keyId": "vctrs-ed25519-2026"
   },
   "permissions": [
     {

@@ -83,7 +83,7 @@ return new class extends Migration
         // ALTER TABLE at all). So RLS goes first, unconditionally.
         DB::unprepared("ALTER TABLE public.{$t} ENABLE ROW LEVEL SECURITY;");
         DB::unprepared("DROP POLICY IF EXISTS {$t}_tenant_isolation ON public.{$t};");
-        DB::unprepared("CREATE POLICY {$t}_tenant_isolation ON public.{$t} USING ({$predicate});");
+        DB::unprepared("CREATE POLICY {$t}_tenant_isolation ON public.{$t} USING ({$predicate}) WITH CHECK ({$predicate});");
         DB::unprepared("ALTER TABLE public.{$t} FORCE ROW LEVEL SECURITY;");
 
         // Reassert `OWNER TO postgres`. Core's baseline schema gives every tenant

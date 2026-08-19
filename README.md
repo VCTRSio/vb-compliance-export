@@ -582,7 +582,7 @@ section:
   axios are bundled inline. One page, no dashboard widgets — the manifest declares no
   `widgets` key, since the `widgets[]` / `widgets()` contract requires declaring both or
   neither.
-- **Distribution** — `"distribution": "extracted"`, signing key id `angusfox-ed25519-2026`.
+- **Distribution** — `"distribution": "extracted"`, signing key id `vctrs-ed25519-2026`.
   Ships a `provider`, so the artifact must be signed by a trusted marketplace key to install.
 
 ### Publishing
