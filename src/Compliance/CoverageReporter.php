@@ -12,11 +12,13 @@ use App\Audit\AuditableRegistry;
  * This is the feature that makes the export honest rather than misleading, so it is
  * generated from the live host rather than written as prose a dealer could outrun.
  *
- * The three states exist because "no rows for this family" is ambiguous, and the two
+ * The four states exist because "no rows for this family" is ambiguous, and the
  * readings mean opposite things to a regulator:
  *   populated              -- rows found in range.
  *   empty_source_present   -- the source is installed; nothing happened in range.
  *   source_not_installed   -- nothing that would populate this family exists here.
+ *   excluded_by_filter     -- the export scope could not have produced a row here,
+ *                             so this section evidences nothing either way.
  */
 final class CoverageReporter
 {
@@ -25,6 +27,45 @@ final class CoverageReporter
     public const STATE_EMPTY_SOURCE_PRESENT = 'empty_source_present';
 
     public const STATE_SOURCE_NOT_INSTALLED = 'source_not_installed';
+
+    public const STATE_EXCLUDED_BY_FILTER = 'excluded_by_filter';
+
+    /**
+     * Which INSTALLED tables actually feed each family, for the coverage probe.
+     *
+     * Deliberately NOT ControlFamilyMap::overrideTables(). That answers "which tables
+     * route TO this family", which is a different question from "what source FEEDS
+     * this family", and using it produced two wrong answers:
+     *
+     *  - sensitive_data_access has no override tables, so it short-circuited to
+     *    "source installed, nothing happened" -- but its ONLY writer platform-wide is
+     *    staff-hub's viewEmployeePII (EmployeeController:236 and :275). On a host
+     *    without staff-hub the highest-stakes family asserted a source it never checked.
+     *  - staff_hub_training_records is NEVER in AuditableRegistry: its rows come from a
+     *    hand-written AuditEvent::create in TrainingRecordController, not from
+     *    AuditObserver. Probing it returned a false "not instrumented" -- the direction
+     *    that conveniently excuses a dealer with no training records.
+     *
+     * So each family names the tables whose PRESENCE IN THE REGISTRY is evidence its
+     * source is installed. A family absent from this map is action-derived: auditing
+     * itself is its source and it is always instrumented.
+     *
+     * @var array<string, array<int, string>>
+     */
+    private const SOURCE_PROBE_TABLES = [
+        ControlFamilyMap::SENSITIVE_DATA_ACCESS => ['staff_hub_employees'],
+        ControlFamilyMap::PERSONNEL_TRAINING => [
+            'staff_hub_employees',   // proxy for staff-hub, which writes training rows
+            'training_modules',
+            'oem_cert_staff_certifications',
+            'oem_cert_requirements',
+        ],
+        ControlFamilyMap::SERVICE_PROVIDER_OVERSIGHT => [
+            'vendor_profiles',
+            'vendor_documents',
+            'vendor_credentials',
+        ],
+    ];
 
     private const ACTIVITY_CAVEAT = 'Activity monitoring covers record mutations across '
         .'audited resources, plus employee-PII view events where the staff-hub plugin is '
@@ -52,7 +93,10 @@ final class CoverageReporter
     private const PERSONNEL_CAVEAT = 'Training records cover onboarding, OEM certification, '
         .'compliance, product and safety training. They are not specifically '
         .'information-security awareness training, and the platform records no field '
-        .'distinguishing which is which.';
+        .'distinguishing which is which. Training records are audited ON CREATION ONLY: '
+        .'later edits to a record, including a change of completion date, produce no '
+        .'audit event, so this section evidences that records were entered and not that '
+        .'they have remained unaltered.';
 
     /** @var array<int, array{citation: string, subject: string, reason: string}> */
     private const NOT_EVIDENCEABLE = [
@@ -80,8 +124,8 @@ final class CoverageReporter
 
     /** @var array<int, string> */
     private const PLATFORM_GAPS = [
-        'No authentication trail exists. Logins, logouts and failed sign-in attempts are '
-            .'not recorded anywhere in the platform.',
+        'No authentication trail exists. This application writes no login, logout or '
+            .'failed sign-in record, and none appears in the audit log.',
         'No network or session origin is recorded: no IP address and no user agent. '
             .'The audit table has ip_address and user_agent columns, but nothing writes '
             .'them, so they are always empty.',
@@ -90,24 +134,33 @@ final class CoverageReporter
         'Scheduled retention enforcement is invisible. Retention purges delete through the '
             .'query builder, which fires no model events and therefore writes no audit row, '
             .'so no evidence of retention enforcement appears in this export.',
+        'Impersonation is not recorded. The audit table has is_impersonated and '
+            .'impersonated_by columns, but nothing writes them, so this export cannot '
+            .'show whether an action was performed by an administrator acting as another '
+            .'user.',
     ];
 
     /**
-     * @param  array<int, array{actor_id: string|null, resource_type: string|null, action: string, is_soft_removal?: bool, total: int}>  $aggregate
+     * @param  array<int, array{actor_id: string|null, resource_type: string|null, action: string, is_soft_removal: bool, total: int}>  $aggregate
      * @param  array<int, string>|null  $installedTables  test seam; defaults to the live registry
-     * @return array{families: array<int, array{key: string, label: string, citation: string, state: string, count: int, caveat: string|null}>, notEvidenceable: array<int, array{citation: string, subject: string, reason: string}>, platformGaps: array<int, string>}
+     * @return array{families: array<int, array{key: string, label: string, citation: string, state: string, count: int, caveat: string|null, crossCut: bool}>, notEvidenceable: array<int, array{citation: string, subject: string, reason: string}>, platformGaps: array<int, string>}
      */
-    public function report(array $aggregate, ?array $installedTables = null): array
-    {
+    public function report(
+        array $aggregate,
+        ?array $installedTables = null,
+        ?ExportFilters $filters = null,
+    ): array {
         $counts = [];
         foreach ($aggregate as $row) {
             $family = ControlFamilyMap::familyFor(
                 $row['resource_type'],
                 $row['action'],
-                // AuditEventReader::aggregate() always supplies this flag. The default
-                // keeps a hand-built or trimmed row from becoming a fatal ErrorException
-                // here, and false is the safe reading: an unflagged row is not a removal.
-                $row['is_soft_removal'] ?? false,
+                // NOT defaulted. Live aggregate() rows always carry the flag, so a
+                // default could only fire off the live path -- and it would silently
+                // misfile every soft removal as change management, the exact
+                // distinction this plugin exists to draw. A loud failure is the safer
+                // one for a legal artifact; fixtures must supply the key.
+                $row['is_soft_removal'],
             );
             $counts[$family] = ($counts[$family] ?? 0) + $row['total'];
         }
@@ -126,7 +179,8 @@ final class CoverageReporter
                 'key' => $key,
                 'label' => ControlFamilyMap::label($key),
                 'citation' => ControlFamilyMap::citation($key),
-                'state' => $this->stateFor($key, $count, $installedTables),
+                'state' => $this->stateFor($key, $count, $installedTables, $filters),
+                'crossCut' => $key === ControlFamilyMap::ACTIVITY_MONITORING,
                 'count' => $count,
                 'caveat' => $this->caveatFor($key),
             ];
@@ -142,17 +196,29 @@ final class CoverageReporter
     /**
      * @param  array<int, string>|null  $installedTables
      */
-    private function stateFor(string $family, int $count, ?array $installedTables): string
-    {
+    private function stateFor(
+        string $family,
+        int $count,
+        ?array $installedTables,
+        ?ExportFilters $filters,
+    ): string {
         if ($count > 0) {
             return self::STATE_POPULATED;
         }
 
-        $required = ControlFamilyMap::overrideTables($family);
+        // Exclusion is not absence. An operator exporting with actions=[create,update]
+        // would otherwise make secure_disposal read "the source is installed and
+        // nothing happened in range" under 314.4(c)(6) -- for deletions that DID
+        // happen and were filtered out. Checked before the source probe, because a
+        // family the scope could not have populated says nothing about its source.
+        if ($filters !== null && ! $this->reachableUnderFilters($family, $filters)) {
+            return self::STATE_EXCLUDED_BY_FILTER;
+        }
 
-        // Families with no override tables (change management, disposal, activity
-        // monitoring, unclassified) are action-derived: auditing itself is their
-        // source, so they are always instrumented.
+        $required = self::SOURCE_PROBE_TABLES[$family] ?? [];
+
+        // A family with no probe tables is action-derived: auditing itself is its
+        // source, so it is always instrumented.
         if ($required === []) {
             return self::STATE_EMPTY_SOURCE_PRESENT;
         }
@@ -164,6 +230,38 @@ final class CoverageReporter
         }
 
         return self::STATE_SOURCE_NOT_INSTALLED;
+    }
+
+    /**
+     * Could the active scope have produced a row in this family at all?
+     *
+     * Conservative: only reports unreachable when the filter DEMONSTRABLY excludes the
+     * family. A false "excluded" would hide a genuine gap, which is the worse error.
+     */
+    private function reachableUnderFilters(string $family, ExportFilters $filters): bool
+    {
+        if ($filters->families !== [] && ! in_array($family, $filters->families, true)) {
+            return false;
+        }
+
+        if ($filters->actions === []) {
+            return true;
+        }
+
+        foreach ($filters->actions as $action) {
+            foreach ([true, false] as $isSoftRemoval) {
+                if (ControlFamilyMap::familyFor(null, $action, $isSoftRemoval) === $family) {
+                    return true;
+                }
+                foreach (ControlFamilyMap::overrideTables($family) as $table) {
+                    if (ControlFamilyMap::familyFor($table, $action, $isSoftRemoval) === $family) {
+                        return true;
+                    }
+                }
+            }
+        }
+
+        return false;
     }
 
     /**
