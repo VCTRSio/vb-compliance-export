@@ -3,6 +3,7 @@
 declare(strict_types=1);
 
 use App\Events\FeedEventRequested;
+use App\Models\Membership;
 use Illuminate\Support\Facades\Event;
 use Vctrs\Plugins\VbComplianceExport\Compliance\AuditEventReader;
 use Vctrs\Plugins\VbComplianceExport\Compliance\ComplianceExportService;
@@ -148,6 +149,53 @@ it('stamps every event with its control family', function () {
     expect(collect($d['events'])->pluck('controlFamily')->all())
         ->toEqualCanonicalizing([M::CHANGE_MANAGEMENT, M::SECURE_DISPOSAL]);
     expect($d['events'][0]['resourceId'])->toBe('veh-1');
+});
+
+it('does not append a second closing object when finish fails after a complete write', function () {
+    // finish() runs inside the caller's try. A throw from IT would otherwise make
+    // abort() append `,"complete":false,...}` after `,"complete":true}` — the exact
+    // unparseable body the abort mechanism exists to prevent.
+    $buffer = '';
+    $emit = function (string $c) use (&$buffer): void { $buffer .= $c; };
+
+    $recorder = new ExportRunRecorder;
+    $writer = new JsonBundleWriter(new RedactionPolicy(false), $recorder);
+    $filters = bundleFilters();
+    $recorder->begin($filters, recorderActor(), 'matter', 'json', false);
+
+    $writer->write($emit, $filters, [], (new CoverageReporter)->report([]), [eventRow()], [], []);
+    $writer->abort($emit, 'run-1', 'finish blew up');
+
+    $decoded = json_decode($buffer, true, 512, JSON_THROW_ON_ERROR);
+    expect($decoded['complete'])->toBeTrue();
+    expect($decoded)->not->toHaveKey('error');
+});
+
+it('never leaves a digest on a failed run', function () {
+    // If finish()'s UPDATE throws, sha256 is still dirty on the instance and a plain
+    // update() would flush it alongside status='failed' — certifying bytes the client
+    // never fully received.
+    $recorder = new ExportRunRecorder;
+    $run = $recorder->begin(bundleFilters(), recorderActor(), 'matter', 'json', false);
+
+    $recorder->hash('some bytes');
+    $run->sha256 = 'a-digest-that-must-not-survive';
+    $recorder->fail();
+
+    expect($run->refresh()->sha256)->toBeNull();
+    expect($run->status)->toBe(ExportRunRecorder::STATUS_FAILED);
+});
+
+it('reports an empty roster as an empty source, not as populated', function () {
+    // A regression flipping this ternary would publish "count 0 / populated" under
+    // 314.4(c)(1) on a tenant with no memberships, and the suite would stay green.
+    Membership::query()->delete();
+
+    $report = app(ComplianceExportService::class)->coverage(bundleFilters());
+    $ac = collect($report['families'])->firstWhere('key', M::ACCESS_CONTROLS);
+
+    expect($ac['count'])->toBe(0);
+    expect($ac['state'])->toBe(CoverageReporter::STATE_EMPTY_SOURCE_PRESENT);
 });
 
 it('closes a failed stream into a document that still parses', function () {

@@ -197,6 +197,12 @@ final class ExportRunRecorder
 
         $this->run->update([
             'row_count' => $this->rowCount,
+            // Explicitly null, never left to the model's dirty state. If finish()'s
+            // UPDATE threw, sha256 and status are still dirty on the instance and this
+            // update() would flush that digest through alongside status='failed' --
+            // certifying bytes the client never fully received, and contradicting this
+            // class's own invariant that a failed row keeps a null digest.
+            'sha256' => null,
             'status' => $status,
         ]);
     }

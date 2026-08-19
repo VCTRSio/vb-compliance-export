@@ -2697,6 +2697,7 @@ Create `tests/Feature/ExportRunRecorderTest.php`:
 declare(strict_types=1);
 
 use App\Events\FeedEventRequested;
+use App\Models\Membership;
 use Illuminate\Support\Facades\Event;
 use Vctrs\Plugins\VbComplianceExport\Compliance\ExportRunRecorder;
 use Vctrs\Plugins\VbComplianceExport\Models\ExportRun;
@@ -3049,6 +3050,12 @@ final class ExportRunRecorder
 
         $this->run->update([
             'row_count' => $this->rowCount,
+            // Explicitly null, never left to the model's dirty state. If finish()'s
+            // UPDATE threw, sha256 and status are still dirty on the instance and this
+            // update() would flush that digest through alongside status='failed' --
+            // certifying bytes the client never fully received, and contradicting this
+            // class's own invariant that a failed row keeps a null digest.
+            'sha256' => null,
             'status' => $status,
         ]);
     }
@@ -3234,6 +3241,53 @@ it('stamps every event with its control family', function () {
     expect(collect($d['events'])->pluck('controlFamily')->all())
         ->toEqualCanonicalizing([M::CHANGE_MANAGEMENT, M::SECURE_DISPOSAL]);
     expect($d['events'][0]['resourceId'])->toBe('veh-1');
+});
+
+it('does not append a second closing object when finish fails after a complete write', function () {
+    // finish() runs inside the caller's try. A throw from IT would otherwise make
+    // abort() append `,"complete":false,...}` after `,"complete":true}` — the exact
+    // unparseable body the abort mechanism exists to prevent.
+    $buffer = '';
+    $emit = function (string $c) use (&$buffer): void { $buffer .= $c; };
+
+    $recorder = new ExportRunRecorder;
+    $writer = new JsonBundleWriter(new RedactionPolicy(false), $recorder);
+    $filters = bundleFilters();
+    $recorder->begin($filters, recorderActor(), 'matter', 'json', false);
+
+    $writer->write($emit, $filters, [], (new CoverageReporter)->report([]), [eventRow()], [], []);
+    $writer->abort($emit, 'run-1', 'finish blew up');
+
+    $decoded = json_decode($buffer, true, 512, JSON_THROW_ON_ERROR);
+    expect($decoded['complete'])->toBeTrue();
+    expect($decoded)->not->toHaveKey('error');
+});
+
+it('never leaves a digest on a failed run', function () {
+    // If finish()'s UPDATE throws, sha256 is still dirty on the instance and a plain
+    // update() would flush it alongside status='failed' — certifying bytes the client
+    // never fully received.
+    $recorder = new ExportRunRecorder;
+    $run = $recorder->begin(bundleFilters(), recorderActor(), 'matter', 'json', false);
+
+    $recorder->hash('some bytes');
+    $run->sha256 = 'a-digest-that-must-not-survive';
+    $recorder->fail();
+
+    expect($run->refresh()->sha256)->toBeNull();
+    expect($run->status)->toBe(ExportRunRecorder::STATUS_FAILED);
+});
+
+it('reports an empty roster as an empty source, not as populated', function () {
+    // A regression flipping this ternary would publish "count 0 / populated" under
+    // 314.4(c)(1) on a tenant with no memberships, and the suite would stay green.
+    Membership::query()->delete();
+
+    $report = app(ComplianceExportService::class)->coverage(bundleFilters());
+    $ac = collect($report['families'])->firstWhere('key', M::ACCESS_CONTROLS);
+
+    expect($ac['count'])->toBe(0);
+    expect($ac['state'])->toBe(CoverageReporter::STATE_EMPTY_SOURCE_PRESENT);
 });
 
 it('closes a failed stream into a document that still parses', function () {
@@ -3422,6 +3476,16 @@ final class JsonBundleWriter
     private bool $eventsOpen = false;
 
     /**
+     * Set once write() has emitted a complete document. abort() must then do nothing:
+     * finish() runs inside the caller's try, and a throw from IT (a deadlock, a lost
+     * connection, a failed outbox insert) would otherwise append a second closing
+     * object after `,"complete":true}` -- producing exactly the unparseable body this
+     * whole abort mechanism exists to prevent. The bytes really are complete and the
+     * digest really does cover them; the failed ledger row is the honest signal.
+     */
+    private bool $closed = false;
+
+    /**
      * @param  callable(string): void  $emit
      * @param  array<string, mixed>  $header
      * @param  array<string, mixed>  $coverage
@@ -3497,6 +3561,7 @@ final class JsonBundleWriter
         $out(',"activitySummary":'.$this->json($this->actorSummary($aggregate)));
 
         $out(',"complete":true}');
+        $this->closed = true;
     }
 
     /**
@@ -3509,6 +3574,10 @@ final class JsonBundleWriter
      */
     public function abort(callable $emit, string $runId, string $message): void
     {
+        if ($this->closed) {
+            return; // a complete document; nothing to close
+        }
+
         if (! $this->started) {
             // Nothing has been emitted, so there is no open structure to close.
             $emit($this->json([

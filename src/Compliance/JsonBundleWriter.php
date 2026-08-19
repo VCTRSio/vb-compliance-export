@@ -37,6 +37,16 @@ final class JsonBundleWriter
 
     private bool $eventsOpen = false;
 
+    /**
+     * Set once write() has emitted a complete document. abort() must then do nothing:
+     * finish() runs inside the caller's try, and a throw from IT (a deadlock, a lost
+     * connection, a failed outbox insert) would otherwise append a second closing
+     * object after `,"complete":true}` -- producing exactly the unparseable body this
+     * whole abort mechanism exists to prevent. The bytes really are complete and the
+     * digest really does cover them; the failed ledger row is the honest signal.
+     */
+    private bool $closed = false;
+
     public function __construct(
         private readonly RedactionPolicy $redaction,
         private readonly ExportRunRecorder $recorder,
@@ -112,6 +122,7 @@ final class JsonBundleWriter
         $out(',"activitySummary":'.$this->json($this->actorSummary($aggregate)));
 
         $out(',"complete":true}');
+        $this->closed = true;
     }
 
     /**
@@ -127,6 +138,10 @@ final class JsonBundleWriter
      */
     public function abort(callable $emit, string $runId, string $message): void
     {
+        if ($this->closed) {
+            return; // a complete document; nothing to close
+        }
+
         if (! $this->started) {
             // Nothing has been emitted, so there is no open structure to close and the
             // whole document is the failure notice.
