@@ -56,28 +56,73 @@ return new class extends Migration
             OR ( (tenant_type)::text = current_setting('app.tenant_type', true)
                  AND (tenant_id)::text = NULLIF(current_setting('app.tenant_id', true), '') )
         SQL;
-        // Reassert postgres ownership BEFORE enabling RLS. Core's baseline schema
-        // gives every tenant table an explicit `OWNER TO postgres` for one reason:
-        // a table owned by the runtime role (app_user) could have its own policies
-        // dropped or its FORCE flag cleared by that role, which unpicks the whole
-        // fail-closed guarantee. Migrations run on the owner connection (postgres),
-        // so this is normally a no-op reassertion — it exists so the guarantee is
-        // carried by the migration itself rather than assumed from the substrate.
+        // ── RLS FIRST. Ownership hardening LAST. ────────────────────────────────
         //
-        // Role-guarded: an external host whose migration role is not a member of
-        // `postgres` would otherwise hard-fail the install on this statement. RLS
-        // below still lands in that case, which is the part that must not be skipped.
-        DB::unprepared(<<<SQL
-            DO \$\$ BEGIN
-              IF EXISTS (SELECT FROM pg_roles WHERE rolname = 'postgres') THEN
-                EXECUTE 'ALTER TABLE public.{$t} OWNER TO postgres';
-              END IF;
-            END \$\$;
-        SQL);
+        // Ordering rationale (this was inverted, and the inversion was a bug):
+        //
+        // An earlier revision reassigned ownership BEFORE enabling RLS, arguing
+        // that a table owned by the runtime role (app_user) could have its own
+        // policies dropped or its FORCE flag cleared by that role. That argument
+        // is real but it does NOT justify the ordering — it only justifies the
+        // statement existing at all. Ownership is reasserted within the same
+        // migration either way, so the end state is identical when both steps
+        // succeed. The ordering only matters when one step FAILS, and there the
+        // two orders are not equivalent:
+        //
+        //   owner-then-RLS: a failed owner step aborts the DO block, aborts the
+        //                   migration, and leaves the table created with NO row
+        //                   level security at all. Fail-OPEN. Unacceptable.
+        //   RLS-then-owner: a failed owner step leaves ENABLE + policy + FORCE
+        //                   already applied. Fail-CLOSED. Worst case is a table
+        //                   that is fully isolated but owned by the migrating
+        //                   role instead of `postgres`.
+        //
+        // Nor does the earlier order buy any privilege: reassigning ownership
+        // never grants the migrating role a capability it did not already have
+        // (Postgres requires you to already be the owner, or a superuser, to
+        // ALTER TABLE at all). So RLS goes first, unconditionally.
         DB::unprepared("ALTER TABLE public.{$t} ENABLE ROW LEVEL SECURITY;");
         DB::unprepared("DROP POLICY IF EXISTS {$t}_tenant_isolation ON public.{$t};");
         DB::unprepared("CREATE POLICY {$t}_tenant_isolation ON public.{$t} USING ({$predicate});");
         DB::unprepared("ALTER TABLE public.{$t} FORCE ROW LEVEL SECURITY;");
+
+        // Reassert `OWNER TO postgres`. Core's baseline schema gives every tenant
+        // table this line so the runtime role (app_user) can never drop the policy
+        // or clear the FORCE flag on a table it owns. On the standard substrate
+        // migrations already run as `postgres`, so this is a no-op reassertion —
+        // it exists so the guarantee travels with the migration rather than being
+        // assumed from the host.
+        //
+        // Two guards, and BOTH are about the same failure. Postgres requires the
+        // current role to be a MEMBER of the target role to reassign ownership;
+        // merely having the role exist is not enough. On a managed host (RDS,
+        // Cloud SQL) the `postgres` role usually EXISTS but the master user
+        // (`vctrs_admin`, `cloudsqlsuperuser`, …) is not a member of it, so a
+        // bare existence check passes and the ALTER then raises
+        // `must be able to SET ROLE "postgres"` (SQLSTATE 42501).
+        //
+        //   1. `pg_has_role(current_user, 'postgres', 'MEMBER')` — the actual
+        //      precondition. The enclosing `EXISTS (… pg_roles …)` is only there
+        //      because pg_has_role() itself throws `undefined_object` when the
+        //      role is absent; the two IFs are nested rather than ANDed so the
+        //      existence test is guaranteed to be evaluated first.
+        //   2. `EXCEPTION WHEN insufficient_privilege OR undefined_object` —
+        //      belt and braces for hosts that revoke SET ROLE by other means, or
+        //      that drop the role between the check and the ALTER. Swallowing is
+        //      correct here: by this point RLS has already landed, so degrading
+        //      to "isolated but not postgres-owned" is strictly better than
+        //      aborting the install.
+        DB::unprepared(<<<SQL
+            DO \$\$ BEGIN
+              IF EXISTS (SELECT FROM pg_roles WHERE rolname = 'postgres') THEN
+                IF pg_has_role(current_user, 'postgres', 'MEMBER') THEN
+                  EXECUTE 'ALTER TABLE public.{$t} OWNER TO postgres';
+                END IF;
+              END IF;
+            EXCEPTION WHEN insufficient_privilege OR undefined_object THEN
+              NULL;
+            END \$\$;
+        SQL);
         DB::unprepared(<<<SQL
             DO \$\$ BEGIN
               IF EXISTS (SELECT FROM pg_roles WHERE rolname = 'app_user') THEN
