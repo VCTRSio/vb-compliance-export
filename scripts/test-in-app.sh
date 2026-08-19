@@ -154,7 +154,10 @@ echo ">> running pest ($TARGET) in worktree ($WT)…"
 # $CORE_REF, and NO change to the worktree. If a gate result moves and nothing in
 # this repo explains it, check `git -C "$MAIN" log --oneline -- composer.lock`
 # and the vendor/ mtimes BEFORE suspecting the plugin.
-docker compose run --rm -T \
+# --no-deps is REQUIRED, not cosmetic: without it `compose run` recreates the shared
+# postgres service, which dangles a network endpoint and takes the whole stack down
+# for every other plugin and session using it.
+docker compose run --rm --no-deps -T \
   -v "$WT:/var/www/html" \
   -v "$MAIN/vendor:/var/www/html/vendor" \
   -v "$PLUGIN:/plugin-src:ro" \

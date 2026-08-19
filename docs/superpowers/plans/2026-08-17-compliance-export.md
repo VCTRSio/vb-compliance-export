@@ -2981,7 +2981,7 @@ final class ExportRunRecorder
         // Loudly, not silently: bytes hashed outside an open run would never enter the
         // digest, and a stored digest that does not cover what the client received is
         // the one failure this record cannot survive.
-        if ($this->hashContext === null) {
+        if ($this->run === null || $this->hashContext === null) {
             throw new LogicException('Cannot hash bytes outside an open run.');
         }
 
@@ -2990,7 +2990,7 @@ final class ExportRunRecorder
 
     public function countRow(): void
     {
-        if ($this->hashContext === null) {
+        if ($this->run === null || $this->hashContext === null) {
             throw new LogicException('Cannot count a row outside an open run.');
         }
 
@@ -3003,7 +3003,6 @@ final class ExportRunRecorder
             return;
         }
 
-        $this->terminal = true;
         $digest = hash_final($this->hashContext);
         // Finalised contexts cannot be reused; nulling it turns a second finish() into
         // a no-op instead of a TypeError thrown after the headers have gone out.
@@ -3023,6 +3022,12 @@ final class ExportRunRecorder
 
             $this->announce();
         });
+
+        // Set AFTER the transaction, not before. If the outbox insert rolls back, the
+        // row reverts to 'running' -- and an early flag would have silenced the
+        // streaming caller's `finally { fail(ABORTED); }`, stranding a run that really
+        // did deliver bytes at 'running' forever.
+        $this->terminal = true;
     }
 
     /**
