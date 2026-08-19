@@ -1616,6 +1616,20 @@ it('rejects an inverted range rather than exporting nothing', function () {
         ->toThrow(InvalidArgumentException::class);
 });
 
+it('rejects a family that cannot filter rows', function () {
+    // access_controls is a memberships snapshot and activity_monitoring a derived
+    // cross-cut, so familyFor() never returns either -- filtering on one made the
+    // aggregate empty by construction, and COVERAGE then reported "source installed,
+    // nothing happened" for a scope that could not have returned a row.
+    foreach ([ControlFamilyMap::ACCESS_CONTROLS, ControlFamilyMap::ACTIVITY_MONITORING] as $family) {
+        expect(fn () => new ExportFilters(
+            'rooftop', '11111111-1111-1111-1111-111111111111',
+            Carbon::parse('2026-01-01'), Carbon::parse('2026-12-31'),
+            [], [], [], [$family],
+        ))->toThrow(InvalidArgumentException::class);
+    }
+});
+
 it('rejects a non-string filter element', function () {
     // These reach whereIn(), and Grammar::parameter() inlines an Expression rather
     // than binding it -- a non-string element is an injection path.
@@ -1743,10 +1757,16 @@ final class ExportFilters
             }
         }
 
-        $unknown = array_diff($families, ControlFamilyMap::families());
-        if ($unknown !== []) {
+        // Validated against rowFamilies(), NOT families(). access_controls is a
+        // memberships snapshot and activity_monitoring is a derived cross-cut, so
+        // familyFor() can never return either -- filtering on one made the aggregate
+        // empty BY CONSTRUCTION, and COVERAGE then reported "the source is installed
+        // and nothing happened" for a scope that could not have returned a row.
+        $unfilterable = array_diff($families, ControlFamilyMap::rowFamilies());
+        if ($unfilterable !== []) {
             throw new InvalidArgumentException(
-                'Unknown control families: '.implode(', ', $unknown),
+                'These control families cannot be used as a filter: '
+                .implode(', ', $unfilterable),
             );
         }
     }
@@ -2154,6 +2174,31 @@ it('reports a family the scope excluded as excluded_by_filter, not as empty', fu
     expect(familyState($report, M::CHANGE_MANAGEMENT)['state'])->toBe(C::STATE_EMPTY_SOURCE_PRESENT);
 });
 
+it('never falsely excludes the activity-monitoring cross-cut', function () {
+    // familyFor() can never RETURN activity_monitoring, but its count sums every
+    // admitted row -- so asking "can familyFor() return it?" answered no under any
+    // action filter and reported excluded_by_filter while create/update rows were
+    // feeding its count. A false exclusion hides a genuine gap, the worse error.
+    $filters = new ExportFilters(
+        'rooftop', '11111111-1111-1111-1111-111111111111',
+        Carbon::parse('2026-01-01'), Carbon::parse('2026-12-31'),
+        [], ['create', 'update'],
+    );
+
+    expect(familyState((new C)->report([], null, $filters), M::ACTIVITY_MONITORING)['state'])
+        ->toBe(C::STATE_EMPTY_SOURCE_PRESENT);
+});
+
+it('marks both non-disjoint counts as crossCut', function () {
+    // access_controls counts PEOPLE once Task 7 writes the roster size, so summing it
+    // into an event total is the same arithmetic error crossCut exists to prevent.
+    $report = (new C)->report([]);
+
+    expect(familyState($report, M::ACTIVITY_MONITORING)['crossCut'])->toBeTrue();
+    expect(familyState($report, M::ACCESS_CONTROLS)['crossCut'])->toBeTrue();
+    expect(familyState($report, M::CHANGE_MANAGEMENT)['crossCut'])->toBeFalse();
+});
+
 it('never marks the access-controls snapshot excluded by an action filter', function () {
     // It is a memberships snapshot, not an event stream, and Task 7 overwrites its
     // count with the roster size -- an "excluded" state there would contradict a
@@ -2298,6 +2343,7 @@ final class CoverageReporter
             'vendor_profiles',
             'vendor_documents',
             'vendor_credentials',
+            'vendor_onboarding', // not registered today; kept in step with TABLE_OVERRIDES
         ],
     ];
 
@@ -2358,20 +2404,20 @@ final class CoverageReporter
 
     /** @var array<int, string> */
     private const PLATFORM_GAPS = [
-        'No authentication trail exists. This application writes no login, logout or '
-            .'failed sign-in record, and none appears in the audit log.',
-        'No network or session origin is recorded: no IP address and no user agent. '
-            .'The audit table has ip_address and user_agent columns, but nothing writes '
-            .'them, so they are always empty.',
+        'No authentication trail is produced by this application. It writes no login, '
+            .'logout or failed sign-in record, and none appears in the audit log.',
+        'No network or session origin is recorded by this application: no IP address '
+            .'and no user agent. The audit table has ip_address and user_agent columns, '
+            .'but this application never writes them.',
         'Customer records are not audited. Access to and modification of the customers '
             .'table produces no audit events.',
         'Scheduled retention enforcement is invisible. Retention purges delete through the '
             .'query builder, which fires no model events and therefore writes no audit row, '
             .'so no evidence of retention enforcement appears in this export.',
-        'Impersonation is not recorded. The audit table has is_impersonated and '
-            .'impersonated_by columns, but nothing writes them, so this export cannot '
-            .'show whether an action was performed by an administrator acting as another '
-            .'user.',
+        'Impersonation is not recorded by this application. The audit table has '
+            .'is_impersonated and impersonated_by columns, but this application never '
+            .'writes them, so this export cannot show whether an action was performed '
+            .'by an administrator acting as another user.',
     ];
 
     /**
@@ -2414,7 +2460,14 @@ final class CoverageReporter
                 'label' => ControlFamilyMap::label($key),
                 'citation' => ControlFamilyMap::citation($key),
                 'state' => $this->stateFor($key, $count, $installedTables, $filters),
-                'crossCut' => $key === ControlFamilyMap::ACTIVITY_MONITORING,
+                // crossCut marks a count that is NOT a disjoint subset of the event
+                // total, so a reader summing the column does not double-count.
+                // activity_monitoring sums every other family; access_controls counts
+                // PEOPLE, not events, once Task 7 writes the roster size into it.
+                'crossCut' => in_array($key, [
+                    ControlFamilyMap::ACTIVITY_MONITORING,
+                    ControlFamilyMap::ACCESS_CONTROLS,
+                ], true),
                 'count' => $count,
                 'caveat' => $this->caveatFor($key),
             ];
@@ -2484,6 +2537,22 @@ final class CoverageReporter
         // state saying the scope excluded it.
         if ($family === ControlFamilyMap::ACCESS_CONTROLS) {
             return true;
+        }
+
+        // Activity monitoring is a CROSS-CUT: familyFor() never returns it, but its
+        // count sums every admitted row. Asking "can familyFor() return it?" answered
+        // no under any action filter, so it reported excluded_by_filter while
+        // create/update rows were feeding its count -- a false exclusion, which hides a
+        // genuine gap and is the worse of the two errors. It is reachable whenever ANY
+        // row family is.
+        if ($family === ControlFamilyMap::ACTIVITY_MONITORING) {
+            foreach (ControlFamilyMap::rowFamilies() as $rowFamily) {
+                if ($this->reachableUnderFilters($rowFamily, $filters)) {
+                    return true;
+                }
+            }
+
+            return false;
         }
 
         if ($filters->actions === []) {
