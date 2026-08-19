@@ -34,7 +34,12 @@ it('keeps values for each allowlisted non-PII status field', function () {
         $out = $p->apply([$field => 'before'], [$field => 'after']);
 
         expect($out['changed_fields'])->toBe([$field]);
-        expect($out['values'][$field])->toBe(['before' => 'before', 'after' => 'after']);
+        expect($out['values'][$field])->toBe([
+            'before' => 'before',
+            'after' => 'after',
+            'before_absent' => false,
+            'after_absent' => false,
+        ]);
     }
 });
 
@@ -46,8 +51,18 @@ it('makes a termination legible through the allowlist', function () {
         ['is_active' => false, 'status' => 'terminated', 'ssn' => '111-11-1111'],
     );
 
-    expect($out['values']['status'])->toBe(['before' => 'active', 'after' => 'terminated']);
-    expect($out['values']['is_active'])->toBe(['before' => true, 'after' => false]);
+    expect($out['values']['status'])->toBe([
+        'before' => 'active',
+        'after' => 'terminated',
+        'before_absent' => false,
+        'after_absent' => false,
+    ]);
+    expect($out['values']['is_active'])->toBe([
+        'before' => true,
+        'after' => false,
+        'before_absent' => false,
+        'after_absent' => false,
+    ]);
     expect($out['values'])->not->toHaveKey('ssn');
 });
 
@@ -67,7 +82,12 @@ it('unlocks every changed value when the values permission is held', function ()
         ['salary' => '60000'],
     );
 
-    expect($out['values']['salary'])->toBe(['before' => '50000', 'after' => '60000']);
+    expect($out['values']['salary'])->toBe([
+        'before' => '50000',
+        'after' => '60000',
+        'before_absent' => false,
+        'after_absent' => false,
+    ]);
 });
 
 it('treats a create as every field changed and a delete as every field removed', function () {
@@ -75,6 +95,17 @@ it('treats a create as every field changed and a delete as every field removed',
 
     expect($p->apply(null, ['a' => 1, 'b' => 2])['changed_fields'])->toEqualCanonicalizing(['a', 'b']);
     expect($p->apply(['a' => 1, 'b' => 2], null)['changed_fields'])->toEqualCanonicalizing(['a', 'b']);
+    // Fail-closed must hold on exactly the two paths where the `?? null` fallback fires.
+    expect($p->apply(null, ['a' => 1, 'b' => 2])['values'])->toBe([]);
+    expect($p->apply(['a' => 1, 'b' => 2], null)['values'])->toBe([]);
+});
+
+it('rejects a case-variant or whitespace-padded allowlist near-miss', function () {
+    $p = new RedactionPolicy(false);
+
+    foreach (['Status', 'STATUS', ' status', 'status ', 'is_Active', 'status.'] as $field) {
+        expect($p->apply([$field => 'a'], [$field => 'b'])['values'])->toBe([]);
+    }
 });
 
 it('reports no changed fields when nothing changed', function () {
@@ -85,6 +116,96 @@ it('reports no changed fields when nothing changed', function () {
 });
 
 it('exposes whether it is a full-value extract so callers can stamp the artifact', function () {
-    expect((new RedactionPolicy(true))->includesValues())->toBeTrue();
-    expect((new RedactionPolicy(false))->includesValues())->toBeFalse();
+    expect((new RedactionPolicy(true))->includesAllValues())->toBeTrue();
+    expect((new RedactionPolicy(false))->includesAllValues())->toBeFalse();
+});
+
+it('reports a disclosure level that does not understate a redacted export', function () {
+    // `values_included: false` alone would tell an auditor no field values were
+    // disclosed, which is untrue -- the allowlist still emits four of them.
+    expect((new RedactionPolicy(false))->disclosureLevel())
+        ->toBe('changed_field_names_plus_reviewed_non_pii_allowlist');
+    expect((new RedactionPolicy(true))->disclosureLevel())->toBe('all_field_values');
+});
+
+it('does not fabricate a change from the observer cast asymmetry', function () {
+    // AuditObserver::updated() passes getOriginal() (cast-transformed) as before and
+    // getAttributes() (raw) as after. A model with 'is_active' => 'boolean' therefore
+    // yields true vs 1 on an update that never touched the column. Under === that
+    // reads as a change -- and is_active is allowlisted, so the fabricated delta would
+    // ship WITH VALUES into the deprovisioning family.
+    $out = (new RedactionPolicy(false))->apply(
+        ['is_active' => true, 'phone' => '555-0100'],
+        ['is_active' => 1, 'phone' => '555-0199'],
+    );
+
+    expect($out['changed_fields'])->toBe(['phone']);
+    expect($out['values'])->toBe([]);
+});
+
+it('does not fabricate a change from datetime formatting', function () {
+    // The same instant renders as "2026-08-19T13:32:31.000000Z" through a datetime
+    // cast and "2026-08-19 13:32:31" raw. deleted_at is allowlisted, so this would
+    // manufacture a record-removal event out of an unrelated edit.
+    $out = (new RedactionPolicy(false))->apply(
+        ['deleted_at' => '2026-08-19T13:32:31.000000Z'],
+        ['deleted_at' => '2026-08-19 13:32:31'],
+    );
+
+    expect($out['changed_fields'])->toBe([]);
+});
+
+it('still detects a real change on an allowlisted field', function () {
+    // The normalisation must not mask genuine deltas -- especially null vs a value,
+    // which are different facts ("unknown" is not "false").
+    expect((new RedactionPolicy(false))->apply(['is_active' => true], ['is_active' => false])['changed_fields'])
+        ->toBe(['is_active']);
+    expect((new RedactionPolicy(false))->apply(['is_active' => null], ['is_active' => false])['changed_fields'])
+        ->toBe(['is_active']);
+    expect((new RedactionPolicy(false))->apply(['deleted_at' => null], ['deleted_at' => '2026-08-19 13:32:31'])['changed_fields'])
+        ->toBe(['deleted_at']);
+});
+
+it('withholds an allowlisted value that is not a short scalar', function () {
+    // The allowlist constrains the field NAME, not what that name holds. A future
+    // plugin table with a JSON or free-text `status` column must not inherit
+    // unreviewed disclosure just by installing.
+    $out = (new RedactionPolicy(false))->apply(
+        ['status' => ['ssn' => 'SSN-999-88-7777']],
+        ['status' => 'terminated'],
+    );
+
+    expect($out['values']['status']['before'])->toBe(['withheld' => 'array']);
+    expect($out['values']['status']['after'])->toBe('terminated');
+
+    $long = str_repeat('x', 300);
+    $out2 = (new RedactionPolicy(false))->apply(['status' => $long], ['status' => 'ok']);
+    expect($out2['values']['status']['before'])->toBe(['withheld' => 'string']);
+});
+
+it('distinguishes an absent key from a stored null', function () {
+    // On an update the action verb tells a consumer nothing about which side a key
+    // was missing from, so "status was NULL, now terminated" would misread an
+    // absent key as a recorded null.
+    $out = (new RedactionPolicy(false))->apply(['id' => 'e1'], ['id' => 'e1', 'status' => 'terminated']);
+
+    expect($out['values']['status']['before_absent'])->toBeTrue();
+    expect($out['values']['status']['after_absent'])->toBeFalse();
+
+    $out2 = (new RedactionPolicy(false))->apply(['status' => null], ['status' => 'terminated']);
+    expect($out2['values']['status']['before_absent'])->toBeFalse();
+});
+
+it('keeps a numeric field name as a string key in values', function () {
+    $out = (new RedactionPolicy(true))->apply(['0' => 'v'], ['0' => 'w']);
+
+    // PHP canonicalises an integer-like array key back to int on assignment, so the
+    // (string) cast cannot survive in the key ITSELF -- array_keys() reports int 0.
+    // What must hold, and what consumers depend on, is that the values entry is
+    // addressable by exactly the name reported in changed_fields, and that the two
+    // key sets agree.
+    expect($out['changed_fields'])->toBe(['0']);
+    expect(array_map(strval(...), array_keys($out['values'])))->toBe($out['changed_fields']);
+    expect($out['values']['0']['before'])->toBe('v');
+    expect($out['values']['0']['after'])->toBe('w');
 });
