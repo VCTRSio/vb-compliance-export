@@ -2174,6 +2174,27 @@ it('reports a family the scope excluded as excluded_by_filter, not as empty', fu
     expect(familyState($report, M::CHANGE_MANAGEMENT)['state'])->toBe(C::STATE_EMPTY_SOURCE_PRESENT);
 });
 
+it('marks a family excluded when a resource-type filter cannot reach it', function () {
+    // The third row-narrowing dimension. Exporting inventory_vehicles only, on a host
+    // running staff-hub and the vendor plugins, previously reported personnel_training
+    // and service_provider_oversight as "source installed, nothing happened" under
+    // 314.4(e) and (f) -- for a scope that could not have returned one of their rows.
+    $filters = new ExportFilters(
+        'rooftop', '11111111-1111-1111-1111-111111111111',
+        Carbon::parse('2026-01-01'), Carbon::parse('2026-12-31'),
+        [], [], ['inventory_vehicles'],
+    );
+
+    $report = (new C)->report([], ['staff_hub_employees', 'vendor_profiles'], $filters);
+
+    expect(familyState($report, M::PERSONNEL_TRAINING)['state'])->toBe(C::STATE_EXCLUDED_BY_FILTER);
+    expect(familyState($report, M::SERVICE_PROVIDER_OVERSIGHT)['state'])->toBe(C::STATE_EXCLUDED_BY_FILTER);
+    // Change management IS reachable for that resource type, so it stays a real gap.
+    expect(familyState($report, M::CHANGE_MANAGEMENT)['state'])->toBe(C::STATE_EMPTY_SOURCE_PRESENT);
+    // And the cross-cut still delegates correctly rather than reporting excluded.
+    expect(familyState($report, M::ACTIVITY_MONITORING)['state'])->toBe(C::STATE_EMPTY_SOURCE_PRESENT);
+});
+
 it('never falsely excludes the activity-monitoring cross-cut', function () {
     // familyFor() can never RETURN activity_monitoring, but its count sums every
     // admitted row -- so asking "can familyFor() return it?" answered no under any
@@ -2566,16 +2587,32 @@ final class CoverageReporter
             return false;
         }
 
-        if ($filters->actions === []) {
+        if ($filters->actions === [] && $filters->resourceTypes === []) {
             return true;
         }
 
-        foreach ($filters->actions as $action) {
+        // All three row-narrowing dimensions must be considered together. An earlier
+        // revision checked families and actions but not resourceTypes, which reproduced
+        // the very wrong this state exists to prevent: exporting with
+        // resourceTypes=['inventory_vehicles'] on a host running staff-hub and the
+        // vendor plugins reported personnel_training and service_provider_oversight as
+        // "the source is installed and nothing happened in range" under 314.4(e) and
+        // (f) -- for a scope that could not have returned one of their rows.
+        //
+        // Candidate resource types: the operator's list if they gave one, otherwise
+        // null (the action-derived default) plus this family's override tables.
+        $candidates = $filters->resourceTypes !== []
+            ? $filters->resourceTypes
+            : array_merge([null], ControlFamilyMap::overrideTables($family));
+
+        // An empty actions filter means "any action the platform emits".
+        $actions = $filters->actions !== []
+            ? $filters->actions
+            : ['create', 'update', 'delete', 'read', 'training.record'];
+
+        foreach ($actions as $action) {
             foreach ([true, false] as $isSoftRemoval) {
-                if (ControlFamilyMap::familyFor(null, $action, $isSoftRemoval) === $family) {
-                    return true;
-                }
-                foreach (ControlFamilyMap::overrideTables($family) as $table) {
+                foreach ($candidates as $table) {
                     if (ControlFamilyMap::familyFor($table, $action, $isSoftRemoval) === $family) {
                         return true;
                     }

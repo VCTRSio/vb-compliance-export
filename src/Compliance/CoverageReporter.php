@@ -287,16 +287,32 @@ final class CoverageReporter
             return false;
         }
 
-        if ($filters->actions === []) {
+        if ($filters->actions === [] && $filters->resourceTypes === []) {
             return true;
         }
 
-        foreach ($filters->actions as $action) {
+        // All three row-narrowing dimensions must be considered together. An earlier
+        // revision checked families and actions but not resourceTypes, which reproduced
+        // the very wrong this state exists to prevent: exporting with
+        // resourceTypes=['inventory_vehicles'] on a host running staff-hub and the
+        // vendor plugins reported personnel_training and service_provider_oversight as
+        // "the source is installed and nothing happened in range" under 314.4(e) and
+        // (f) -- for a scope that could not have returned one of their rows.
+        //
+        // Candidate resource types: the operator's list if they gave one, otherwise
+        // null (the action-derived default) plus this family's override tables.
+        $candidates = $filters->resourceTypes !== []
+            ? $filters->resourceTypes
+            : array_merge([null], ControlFamilyMap::overrideTables($family));
+
+        // An empty actions filter means "any action the platform emits".
+        $actions = $filters->actions !== []
+            ? $filters->actions
+            : ['create', 'update', 'delete', 'read', 'training.record'];
+
+        foreach ($actions as $action) {
             foreach ([true, false] as $isSoftRemoval) {
-                if (ControlFamilyMap::familyFor(null, $action, $isSoftRemoval) === $family) {
-                    return true;
-                }
-                foreach (ControlFamilyMap::overrideTables($family) as $table) {
+                foreach ($candidates as $table) {
                     if (ControlFamilyMap::familyFor($table, $action, $isSoftRemoval) === $family) {
                         return true;
                     }
