@@ -113,6 +113,20 @@ function csvRow(array $overrides = []): array
     ], $overrides);
 }
 
+it('constructs the CSV writer before opening a ledger row', function () {
+    // A promoted-property constructor cannot throw, so nothing behavioural asserts this
+    // ordering — yet a refactor hoisting begin() above the writer construction would
+    // orphan a permanent 'running' ledger row the moment a throwing constructor lands.
+    // Asserted on source order, which is the only thing that can fail here today.
+    $src = file_get_contents(
+        (new ReflectionClass(ComplianceExportService::class))->getFileName(),
+    );
+    $body = substr($src, strpos($src, 'function streamCsv'));
+    $body = substr($body, 0, strpos($body, 'return $response;'));
+
+    expect(strpos($body, 'new CsvWriter'))->toBeLessThan(strpos($body, '->begin('));
+});
+
 it('starts with the header row and no leading comment', function () {
     $out = csv(false, []);
 

@@ -278,7 +278,7 @@ $isSoftRemoval = ControlFamilyMap::isSoftRemoval(
     $row['after_json'] ?? null,
     $row['procedure'] ?? null,
 );
-$family = ControlFamilyMap::familyFor($row['resource_type'] ?? null, (string) $row['action'], $isSoftRemoval);
+$family = ControlFamilyMap::familyFor($row['resource_type'] ?? null, (string) ($row['action'] ?? ''), $isSoftRemoval);
 ```
 
 - [ ] **Step 1: Write the failing test**
@@ -3622,7 +3622,7 @@ final class JsonBundleWriter
             // aggregate uses, so the counts and the listing cannot disagree.
             'controlFamily' => ControlFamilyMap::familyFor(
                 $row['resource_type'] ?? null,
-                (string) $row['action'],
+                (string) ($row['action'] ?? ''),
                 ControlFamilyMap::isSoftRemoval(
                     $row['before_json'] ?? null,
                     $row['after_json'] ?? null,
@@ -3632,7 +3632,7 @@ final class JsonBundleWriter
             'occurredAt' => $row['created_at'] ?? null,
             'actorId' => $row['actor_id'] ?? null,
             'actorType' => $row['actor_type'] ?? null,
-            'action' => (string) $row['action'],
+            'action' => (string) ($row['action'] ?? ''),
             'procedure' => $row['procedure'] ?? null,
             'resourceType' => $row['resource_type'] ?? null,
             'resourceId' => $row['resource_id'] ?? null,
@@ -3981,6 +3981,20 @@ function csvRow(array $overrides = []): array
     ], $overrides);
 }
 
+it('constructs the CSV writer before opening a ledger row', function () {
+    // A promoted-property constructor cannot throw, so nothing behavioural asserts this
+    // ordering — yet a refactor hoisting begin() above the writer construction would
+    // orphan a permanent 'running' ledger row the moment a throwing constructor lands.
+    // Asserted on source order, which is the only thing that can fail here today.
+    $src = file_get_contents(
+        (new ReflectionClass(ComplianceExportService::class))->getFileName(),
+    );
+    $body = substr($src, strpos($src, 'function streamCsv'));
+    $body = substr($body, 0, strpos($body, 'return $response;'));
+
+    expect(strpos($body, 'new CsvWriter'))->toBeLessThan(strpos($body, '->begin('));
+});
+
 it('starts with the header row and no leading comment', function () {
     $out = csv(false, []);
 
@@ -4107,7 +4121,7 @@ final class CsvWriter
 
             $family = ControlFamilyMap::familyFor(
                 $row['resource_type'] ?? null,
-                (string) $row['action'],
+                (string) ($row['action'] ?? ''),
                 ControlFamilyMap::isSoftRemoval(
                     $row['before_json'] ?? null,
                     $row['after_json'] ?? null,
@@ -4119,7 +4133,7 @@ final class CsvWriter
                 (string) ($row['created_at'] ?? ''),
                 $family,
                 ControlFamilyMap::citation($family),
-                (string) $row['action'],
+                (string) ($row['action'] ?? ''),
                 (string) ($row['procedure'] ?? ''),
                 (string) ($row['actor_id'] ?? ''),
                 (string) ($row['actor_type'] ?? ''),

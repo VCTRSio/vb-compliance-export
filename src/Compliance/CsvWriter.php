@@ -67,7 +67,7 @@ final class CsvWriter
             // to a regulator would disagree about what the same row evidences.
             $family = ControlFamilyMap::familyFor(
                 $row['resource_type'] ?? null,
-                (string) $row['action'],
+                (string) ($row['action'] ?? ''),
                 ControlFamilyMap::isSoftRemoval(
                     $row['before_json'] ?? null,
                     $row['after_json'] ?? null,
@@ -79,7 +79,7 @@ final class CsvWriter
                 (string) ($row['created_at'] ?? ''),
                 $family,
                 ControlFamilyMap::citation($family),
-                (string) $row['action'],
+                (string) ($row['action'] ?? ''),
                 (string) ($row['procedure'] ?? ''),
                 (string) ($row['actor_id'] ?? ''),
                 (string) ($row['actor_type'] ?? ''),
@@ -135,19 +135,24 @@ final class CsvWriter
      * One RFC 4180 record.
      *
      * The `escape` argument is EXPLICITLY EMPTY, and that is load-bearing rather than
-     * boilerplate for the PHP 8.4 deprecation. PHP's default escape is a proprietary
-     * backslash mechanism that is not part of RFC 4180, and it corrupts the grid on real
-     * data: a value ending in a backslash -- a Windows path in a `status` note, say --
-     * emits as
+     * boilerplate for the PHP 8.4 deprecation. Getting the REASON right matters as much
+     * as the argument, because a maintainer who re-tests it wrongly will revert it.
      *
-     *     x,"ends\",z
+     * PHP's default escape is a proprietary backslash mechanism that is not part of
+     * RFC 4180. The real corruption is a backslash-quote pair in a value: `a\"b` emits
+     * as
      *
-     * where the backslash escapes the CLOSING QUOTE. Every conforming reader then treats
-     * the rest of the line as part of that one field, the row loses columns, and a
-     * regulator's spreadsheet silently misreports the event. Measured, not assumed: with
-     * the default escape that row parses as 2 fields; with '' it emits `x,ends\,z` and
-     * parses as 3. `a\"b` likewise emits an unescaped inner quote under the default and
-     * a correctly doubled `""` with ''.
+     *     x,"a\"b",z
+     *
+     * with the inner quote left unescaped instead of doubled, so a CONFORMING reader --
+     * Excel, LibreOffice, Python's csv -- reads the wrong value out of that cell. The
+     * file opens perfectly and the regulator never sees it. With '' the same value emits
+     * a correctly doubled `""` and round-trips exactly.
+     *
+     * A merely TRAILING backslash (`x,"ends\",z`) is the milder case and is easy to
+     * misdiagnose: it parses correctly in conforming readers and mis-parses ONLY under
+     * PHP's own default-escape fgetcsv. Do not re-test this method with fgetcsv defaults,
+     * see that output "break", and conclude the empty escape is wrong.
      *
      * The second reason is the stream itself: on PHP 8.4 the omitted argument raises a
      * deprecation on EVERY line, and under a StreamedResponse with display_errors that

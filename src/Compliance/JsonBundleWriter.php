@@ -186,7 +186,7 @@ final class JsonBundleWriter
             // aggregate uses, so the counts and the listing cannot disagree.
             'controlFamily' => ControlFamilyMap::familyFor(
                 $row['resource_type'] ?? null,
-                (string) $row['action'],
+                (string) ($row['action'] ?? ''),
                 ControlFamilyMap::isSoftRemoval(
                     $row['before_json'] ?? null,
                     $row['after_json'] ?? null,
@@ -196,7 +196,7 @@ final class JsonBundleWriter
             'occurredAt' => $row['created_at'] ?? null,
             'actorId' => $row['actor_id'] ?? null,
             'actorType' => $row['actor_type'] ?? null,
-            'action' => (string) $row['action'],
+            'action' => (string) ($row['action'] ?? ''),
             'procedure' => $row['procedure'] ?? null,
             'resourceType' => $row['resource_type'] ?? null,
             'resourceId' => $row['resource_id'] ?? null,
