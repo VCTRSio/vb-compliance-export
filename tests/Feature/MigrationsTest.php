@@ -165,3 +165,27 @@ it('grants the app_user runtime role DML on the ledger table', function () {
 
     expect($owner)->not->toBe('app_user');
 });
+
+it('carries its own guarded app_user grant in the migration source', function () {
+    // The live-catalog grant assertion above proves the END STATE, but it passes even
+    // with this migration's whole RLS/grant block deleted — core's baseline runs
+    // ALTER DEFAULT PRIVILEGES ... TO app_user, so the grant exists here regardless.
+    // On a foreign host installing this plugin as an extracted artifact there is no
+    // such baseline, and the migration's own GRANT is the only thing standing between
+    // app_user and a table it cannot query. Asserted on the source, because that is
+    // the only place the difference is visible from this harness.
+    $migration = glob(__DIR__.'/../../database/migrations/*_create_vb_compliance_export_runs_table.php')[0]
+        ?? glob(dirname(__DIR__, 2).'/database/migrations/*_create_vb_compliance_export_runs_table.php')[0]
+        ?? null;
+
+    if ($migration === null) {
+        $migration = glob('/plugin-src/database/migrations/*_create_vb_compliance_export_runs_table.php')[0] ?? null;
+    }
+
+    expect($migration)->not->toBeNull();
+
+    $sql = file_get_contents($migration);
+
+    expect($sql)->toContain("rolname = 'app_user'");
+    expect($sql)->toContain('GRANT SELECT, INSERT, UPDATE, DELETE ON public.');
+});
