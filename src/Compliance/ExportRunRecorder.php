@@ -6,6 +6,9 @@ namespace Vctrs\Plugins\VbComplianceExport\Compliance;
 
 use App\Events\FeedEventRequested;
 use App\Support\TenantContext;
+use Illuminate\Support\Facades\DB;
+use InvalidArgumentException;
+use LogicException;
 use Vctrs\Plugins\VbComplianceExport\Models\ExportRun;
 
 /**
@@ -36,18 +39,18 @@ final class ExportRunRecorder
     private int $rowCount = 0;
 
     /**
-     * Open the ledger row. Call this before the first byte reaches the client.
+     * Set by finish() or fail(). Both are no-ops afterwards.
      *
-     * tenant_type / tenant_id are deliberately NOT passed here. ExportRun extends
-     * PluginModel, so BelongsToTenant stamps both from the bound TenantContext on
-     * `creating`, and ExportRun::$fillable lists neither -- passing them would be
-     * stripped by mass-assignment and read as load-bearing by the next person.
-     * The consequence to know: the ledger row is filed under the AMBIENT tenant,
-     * not $filters->tenantId. Those agree on every real call path (the controller
-     * builds the filters from the same resolved context), so callers that export
-     * for a tenant other than the active one -- a console command, a queued job --
-     * must enter that tenant's context (SystemContext) before calling begin(),
-     * or the evidence lands under the wrong tenant's RLS policy.
+     * This exists because the natural way for a streaming caller to guarantee a
+     * disconnect is recorded is `try { ...; finish(); } finally { fail(ABORTED); }` --
+     * and without a terminal guard that overwrites the status of EVERY SUCCESSFUL
+     * export to 'aborted' while leaving the correct digest attached. The ledger would
+     * then claim every extract was abandoned. Chain of custody inverted.
+     */
+    private bool $terminal = false;
+
+    /**
+     * Open the ledger row. Call this before the first byte reaches the client.
      */
     public function begin(
         ExportFilters $filters,
@@ -56,9 +59,53 @@ final class ExportRunRecorder
         string $format,
         bool $valuesIncluded,
     ): ExportRun {
+        if ($this->run !== null) {
+            throw new LogicException('This recorder has already begun a run.');
+        }
+
+        // The stated purpose is the point of the record. `matter` is a NOT NULL
+        // varchar(255), which '' and '   ' both satisfy, so without this a
+        // chain-of-custody row could be filed with no stated purpose at all -- and the
+        // feed summary would read: run for "   ". Rejected BEFORE any byte streams,
+        // and before the row exists, so a rejected export leaves no ledger entry to
+        // explain away.
+        $matter = trim($matter);
+        if ($matter === '') {
+            throw new InvalidArgumentException('A matter or purpose label is required.');
+        }
+        if (mb_strlen($matter) > 255) {
+            throw new InvalidArgumentException('The matter label must be 255 characters or fewer.');
+        }
+
+        // The ledger row's tenant columns are stamped by BelongsToTenant from the
+        // AMBIENT context, and ExportRun::$fillable lists neither -- deliberately,
+        // because a forgeable tenant column on an audit record is worse than an
+        // inconvenient one. Widening $fillable would also be useless: the table's RLS
+        // policy is `USING (...)` with no `WITH CHECK`, and Postgres reuses USING as
+        // the INSERT check, so a mismatched tenant is rejected outright on the runtime
+        // connection anyway.
+        //
+        // So the scope being exported must match the context we are running in. And
+        // ExportFilters::toArray() omits tenant identity by design, so on a divergent
+        // path the tenant actually exported would be UNRECOVERABLE from the record --
+        // which is why this is an assertion here rather than a note for the caller.
+        // Callers exporting for another tenant (a console command, a queued job) must
+        // enter that tenant's context before calling begin().
+        $ctx = app(TenantContext::class);
+        if ($filters->tenantType !== $ctx->activeTenantType()
+            || $filters->tenantId !== $ctx->activeTenantId()) {
+            throw new InvalidArgumentException(
+                'Refusing to record an export whose scope is not the active tenant.',
+            );
+        }
+
         $this->hashContext = hash_init('sha256');
         $this->rowCount = 0;
 
+        // tenant_type / tenant_id are NOT passed: they are not fillable, so they would
+        // be silently discarded by mass assignment while reading as load-bearing to
+        // the next person. BelongsToTenant stamps them on `creating`, and the check
+        // above is what makes that stamp equal to $filters' scope.
         $this->run = ExportRun::query()->create([
             'actor_id' => $actorId,
             'matter' => $matter,
@@ -75,29 +122,54 @@ final class ExportRunRecorder
 
     public function hash(string $chunk): void
     {
-        if ($this->hashContext !== null) {
-            hash_update($this->hashContext, $chunk);
+        // Loudly, not silently: bytes hashed outside an open run would never enter the
+        // digest, and a stored digest that does not cover what the client received is
+        // the one failure this record cannot survive.
+        if ($this->hashContext === null) {
+            throw new LogicException('Cannot hash bytes outside an open run.');
         }
+
+        hash_update($this->hashContext, $chunk);
     }
 
     public function countRow(): void
     {
+        if ($this->hashContext === null) {
+            throw new LogicException('Cannot count a row outside an open run.');
+        }
+
         $this->rowCount++;
     }
 
     public function finish(): void
     {
-        if ($this->run === null || $this->hashContext === null) {
+        // Terminal-guarded first: fail() then finish() must not re-certify a run
+        // already marked failed by stamping `completed` and a digest over it.
+        if ($this->terminal || $this->run === null || $this->hashContext === null) {
             return;
         }
 
-        $this->run->update([
-            'row_count' => $this->rowCount,
-            'sha256' => hash_final($this->hashContext),
-            'status' => self::STATUS_COMPLETED,
-        ]);
+        $this->terminal = true;
+        $digest = hash_final($this->hashContext);
+        // Finalised contexts cannot be reused; nulling it turns a second finish() into
+        // a no-op instead of a TypeError thrown after the headers have gone out,
+        // inside the streamed response.
+        $this->hashContext = null;
 
-        $this->announce();
+        // One transaction so the row and its outbox entry commit together. The
+        // OutboxDispatcher writes the feed event into event_outbox INSIDE the caller's
+        // transaction by contract; without one, a crash between the two leaves a
+        // certified extract with no visibility entry. This runs after the last byte,
+        // so it holds no transaction open across the stream.
+        DB::transaction(function () use ($digest): void {
+            $this->run->update([
+                'row_count' => $this->rowCount,
+                'sha256' => $digest,
+                'status' => self::STATUS_COMPLETED,
+            ]);
+
+            $this->announce();
+        });
     }
 
     /**
@@ -107,10 +179,27 @@ final class ExportRunRecorder
      */
     public function fail(string $status = self::STATUS_FAILED): void
     {
-        $this->run?->update([
+        // No-op once terminal. A streaming caller records a disconnect with
+        // `try { ...; finish(); } finally { fail(ABORTED); }`, and without this guard
+        // that marks every SUCCESSFUL export aborted -- with the correct digest still
+        // attached, so nothing about the row looks wrong.
+        if ($this->terminal || $this->run === null) {
+            return;
+        }
+
+        $this->terminal = true;
+        $this->hashContext = null;
+
+        $this->run->update([
             'row_count' => $this->rowCount,
             'status' => $status,
         ]);
+    }
+
+    /** Has this run already reached a terminal state? */
+    public function isFinished(): bool
+    {
+        return $this->terminal;
     }
 
     public function run(): ?ExportRun
