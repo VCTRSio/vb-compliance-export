@@ -2154,6 +2154,20 @@ it('reports a family the scope excluded as excluded_by_filter, not as empty', fu
     expect(familyState($report, M::CHANGE_MANAGEMENT)['state'])->toBe(C::STATE_EMPTY_SOURCE_PRESENT);
 });
 
+it('never marks the access-controls snapshot excluded by an action filter', function () {
+    // It is a memberships snapshot, not an event stream, and Task 7 overwrites its
+    // count with the roster size -- an "excluded" state there would contradict a
+    // non-zero count in the same row.
+    $filters = new ExportFilters(
+        'rooftop', '11111111-1111-1111-1111-111111111111',
+        Carbon::parse('2026-01-01'), Carbon::parse('2026-12-31'),
+        [], ['create'],
+    );
+
+    expect(familyState((new C)->report([], null, $filters), M::ACCESS_CONTROLS)['state'])
+        ->not->toBe(C::STATE_EXCLUDED_BY_FILTER);
+});
+
 it('does not mark a family excluded when no filter narrows it', function () {
     $report = (new C)->report([]);
 
@@ -2462,6 +2476,14 @@ final class CoverageReporter
     {
         if ($filters->families !== [] && ! in_array($family, $filters->families, true)) {
             return false;
+        }
+
+        // Access controls is a memberships SNAPSHOT, not an event stream, so an action
+        // filter cannot narrow it. Marking it excluded would contradict Task 7, which
+        // overwrites the row with the roster size -- a non-zero count sitting beside a
+        // state saying the scope excluded it.
+        if ($family === ControlFamilyMap::ACCESS_CONTROLS) {
+            return true;
         }
 
         if ($filters->actions === []) {
