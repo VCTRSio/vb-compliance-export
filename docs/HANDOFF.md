@@ -94,7 +94,7 @@ Verified for this handoff, not assumed.
 | `manifest.json` `"distribution"` | `"extracted"` ✅ |
 | `manifest.json` `widgets` key | **absent** ✅ (the `widgets[]` / `widgets()` contract requires both or neither, and v1 declares no widget) |
 | Permission keys slug-prefixed | ✅ all 3 under `permissions` and all 3 under `permissionGrants` are `vb-compliance-export.*` (6 matching lines) |
-| `keyId` | `angusfox-ed25519-2026` ✅ — in `marketplace/manifest.json` and `.github/workflows/release.yml`. Correctly **not** in the plugin `manifest.json`; artifact digest/signature/keyId belong to the marketplace manifest. |
+| `keyId` | `vctrs-ed25519-2026` ✅ — in `marketplace/manifest.json` and `.github/workflows/release.yml`. Correctly **not** in the plugin `manifest.json`; artifact digest/signature/keyId belong to the marketplace manifest. |
 | `.github/workflows/release.yml` | present, 2729 bytes, unmodified from the template; tags `v*`, builds, runs `scripts/build-zip.sh`, signs with `tools/sign.php`, publishes, and prints the marketplace `artifact` block to the job summary. |
 | `.github/workflows/ci.yml` | present — vitest + build + `php -l` sweep + `php tools/plugin-lint.php`. |
 | `dist/` committed? | **No**, and must stay that way. It is gitignored; `release.yml` and `scripts/build-zip.sh` build it. |
@@ -483,7 +483,7 @@ chat.** Listed in order.
 7. **`gh release create` / release verification** — confirm the ZIP and `.sig` are attached and
    that the job summary printed the `artifact` block. *Requires owner approval.*
 8. **Marketplace submission** — copy CI's `artifact` block **verbatim** (URL, digest,
-   signature, `keyId: angusfox-ed25519-2026`) into
+   signature, `keyId: vctrs-ed25519-2026`) into
    `marketplace-repository/plugins/vb-compliance-export/manifest.json`, replacing the two
    `REPLACE-WITH-VALUE-PRINTED-BY-RELEASE-CI` placeholders. **Use CI's digest and signature,
    never a local build's** — local ZIP bytes differ from CI ZIP bytes, so locally computed
@@ -491,3 +491,44 @@ chat.** Listed in order.
 
 A local commit on `feat/compliance-export` is expected and is the correct end state for this
 build. Everything past that is gated.
+
+---
+
+## AMENDMENT — 2026-08-19 (post-review, owner-directed)
+
+Two changes were made to this reviewed branch after the final review, on owner
+instruction, in commit `0a9e801`. The full gate was re-run afterwards and is green.
+
+**1. Publisher identity → VCTRS.** `author` is now `"VCTRS"` and the signing key is
+`vctrs-ed25519-2026` (pubkey `xwrZM4oG+MTlm5a2CVi3DEkE3zl1ctsHGA9j5kDuluw=`) across
+`manifest.json`, `plugin.spec.json`, `marketplace/manifest.json`,
+`.github/workflows/release.yml` and `scripts/test-in-app.sh`. That key was **already**
+present in `marketplace-repository/trusted-keys.json` as publisher "VCTRS" and the local
+`vctrs.pubkey.b64` matches it byte for byte, so **no keyring change is required**.
+sign→verify was round-tripped against the local private key before the swap (rc=0), and
+verified to reject a foreign pubkey (rc=1).
+
+Any earlier reference in this document to Angus Fox or `angusfox-ed25519-2026` has been
+corrected. The release step that read a key file named
+`angusfox-ed25519-2026.privkey.b64` was **broken** — no such file exists; the real file
+is `vctrs.privkey.b64`. That command would have failed as written.
+
+**2. FORCE-RLS recipe standardized across all three sibling plugins.** All tenant
+migrations in vb-departure-debrief, vb-compliance-export and vb-integration-health now
+carry the identical six elements: `ENABLE` + `FORCE ROW LEVEL SECURITY` + a
+`tenant_isolation` policy with explicit `USING` **and** `WITH CHECK` + a
+`pg_has_role`-guarded `OWNER TO postgres` + the `app_user` grant, with RLS applied
+**before** ownership so a failed owner step degrades to "isolated but not postgres-owned"
+rather than fail-open.
+
+Before this pass the three repos each implemented the guardrail differently — one omitted
+`OWNER TO postgres` entirely, one left `WITH CHECK` implicit (Postgres defaults it to
+the `USING` predicate, so this was never a hole), and one used a **bare**
+`ALTER TABLE … OWNER TO postgres` that raises `must be able to SET ROLE "postgres"`
+(SQLSTATE 42501) and aborts the whole install on a managed host (RDS, Cloud SQL) where the
+migrating role is not a member of `postgres`. None of the three individual reviews could
+see this, because each only looked at its own repo.
+
+**Gate re-run after both changes** — `bash scripts/test-in-app.sh`: **156 passed (561 assertions)**;
+`npm run test`: **24 passed**; `npm run build`: clean; `php tools/plugin-lint.php`: clean.
+Core firewall re-verified EMPTY (`vctrbase-php` and `vctrbase-toolbox` both untouched).
