@@ -26,6 +26,13 @@ use Vctrs\Plugins\VbComplianceExport\Models\ExportRun;
  */
 final class ExportRunRecorder
 {
+    /**
+     * The domain invariant for a chain-of-custody purpose label. The HTTP controller
+     * references THIS constant rather than repeating the literal, so the two cannot
+     * drift; it applies its own, stricter minimum on top.
+     */
+    public const MATTER_MAX_LENGTH = 255;
+
     public const STATUS_RUNNING = 'running';
     public const STATUS_COMPLETED = 'completed';
     public const STATUS_ABORTED = 'aborted';
@@ -73,8 +80,8 @@ final class ExportRunRecorder
         if ($matter === '') {
             throw new InvalidArgumentException('A matter or purpose label is required.');
         }
-        if (mb_strlen($matter) > 255) {
-            throw new InvalidArgumentException('The matter label must be 255 characters or fewer.');
+        if (mb_strlen($matter) > self::MATTER_MAX_LENGTH) {
+            throw new InvalidArgumentException('The matter label must be '.self::MATTER_MAX_LENGTH.' characters or fewer.');
         }
 
         // The ledger row's tenant columns are stamped by BelongsToTenant from the

@@ -1429,6 +1429,7 @@ use Carbon\Carbon;
 use Vctrs\Plugins\VbComplianceExport\Compliance\AuditEventReader;
 use Vctrs\Plugins\VbComplianceExport\Compliance\ControlFamilyMap;
 use Vctrs\Plugins\VbComplianceExport\Compliance\ExportFilters;
+use Vctrs\Plugins\VbComplianceExport\Compliance\ExportRunRecorder;
 
 /**
  * audit_events.created_at is DB-defaulted and AuditEvent sets $timestamps = false,
@@ -2895,6 +2896,13 @@ use Vctrs\Plugins\VbComplianceExport\Models\ExportRun;
  */
 final class ExportRunRecorder
 {
+    /**
+     * The domain invariant for a chain-of-custody purpose label. The HTTP controller
+     * references THIS constant rather than repeating the literal, so the two cannot
+     * drift; it applies its own, stricter minimum on top.
+     */
+    public const MATTER_MAX_LENGTH = 255;
+
     public const STATUS_RUNNING = 'running';
     public const STATUS_COMPLETED = 'completed';
     public const STATUS_ABORTED = 'aborted';
@@ -2937,8 +2945,8 @@ final class ExportRunRecorder
         if ($matter === '') {
             throw new InvalidArgumentException('A matter or purpose label is required.');
         }
-        if (mb_strlen($matter) > 255) {
-            throw new InvalidArgumentException('The matter label must be 255 characters or fewer.');
+        if (mb_strlen($matter) > self::MATTER_MAX_LENGTH) {
+            throw new InvalidArgumentException('The matter label must be '.self::MATTER_MAX_LENGTH.' characters or fewer.');
         }
 
         // The ledger row's tenant columns are stamped by BelongsToTenant from the
@@ -4490,8 +4498,10 @@ class ExportsController
     private const VALUES_PERMISSION = 'vb-compliance-export.values.include.rooftop';
 
     /**
-     * Shared with ExportRunRecorder::begin()'s own guard. The controller is stricter;
-     * the two must move together, so the literal lives here rather than twice.
+     * A controller-only floor. ExportRunRecorder::begin() enforces only non-blank and
+     * MATTER_MAX_LENGTH, so this minimum is NOT shared with it -- a job or console
+     * caller can legitimately file a 1-character matter. The maximum IS shared, via
+     * ExportRunRecorder::MATTER_MAX_LENGTH below.
      */
     private const MATTER_MIN_LENGTH = 3;
 
@@ -4604,7 +4614,7 @@ class ExportsController
             $request->merge(['matter' => trim((string) $request->input('matter'))]);
             $rules['matter'] = [
                 'required', 'string',
-                'min:'.self::MATTER_MIN_LENGTH, 'max:255',
+                'min:'.self::MATTER_MIN_LENGTH, 'max:'.ExportRunRecorder::MATTER_MAX_LENGTH,
                 // A NUL survives trim() (it is stripped only at the ends) and passes
                 // string|min|max, then streams bytes, makes finish() throw when the
                 // outbox payload is written -- so the delivered artifact says

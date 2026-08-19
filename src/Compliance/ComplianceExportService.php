@@ -113,11 +113,16 @@ final class ComplianceExportService
         $aggregate = $this->reader->aggregate($filters);
         $roster = $this->rosterReader->roster($filters->tenantType, $filters->tenantId);
 
-        $run = $recorder->begin($filters, $actorId, $matter, 'json', $includeValues);
         // Through coverageFor(), so the artifact's coverage block carries the same
         // access-controls overwrite the preview does. Calling the reporter directly
         // here is what made one document contradict itself.
         $coverage = $this->coverageFor($filters, $aggregate, $roster);
+
+        // begin() LAST of everything that can fault. Nothing between here and the
+        // StreamedResponse touches the database or throws, so "a ledger row implies an
+        // export was actually attempted" is total rather than contingent on
+        // CoverageReporter staying free of queries.
+        $run = $recorder->begin($filters, $actorId, $matter, 'json', $includeValues);
 
         $response = new StreamedResponse(function () use (
             $writer, $filters, $coverage, $roster, $aggregate, $recorder, $run, $matter

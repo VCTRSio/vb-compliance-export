@@ -17,6 +17,7 @@ use Symfony\Component\HttpFoundation\StreamedResponse;
 use Vctrs\Plugins\VbComplianceExport\Compliance\ComplianceExportService;
 use Vctrs\Plugins\VbComplianceExport\Compliance\ControlFamilyMap;
 use Vctrs\Plugins\VbComplianceExport\Compliance\ExportFilters;
+use Vctrs\Plugins\VbComplianceExport\Compliance\ExportRunRecorder;
 
 /**
  * The export surface: filter facets, the coverage preview, and the two streamed
@@ -40,8 +41,10 @@ class ExportsController
     private const VALUES_PERMISSION = 'vb-compliance-export.values.include.rooftop';
 
     /**
-     * Shared with ExportRunRecorder::begin()'s own guard. The controller is stricter;
-     * the two must move together, so the literal lives here rather than twice.
+     * A controller-only floor. ExportRunRecorder::begin() enforces only non-blank and
+     * MATTER_MAX_LENGTH, so this minimum is NOT shared with it -- a job or console
+     * caller can legitimately file a 1-character matter. The maximum IS shared, via
+     * ExportRunRecorder::MATTER_MAX_LENGTH below.
      */
     private const MATTER_MIN_LENGTH = 3;
 
@@ -133,11 +136,13 @@ class ExportsController
             return $format === 'json'
                 ? $this->service->streamJson($filters, $ctx->userId(), $matter, $includeValues)
                 : $this->service->streamCsv($filters, $ctx->userId(), $matter, $includeValues);
-        // NOT a dead backstop -- LOAD-BEARING. ExportFilters' array_is_list() guard has
-        // no validation rule above it, so an associative filter array (family[k]=...)
-        // reaches the constructor and is caught only here. Do not delete this as
-        // unreachable. Scoped as tightly as possible for the same reason: it must not
-        // relabel an InvalidArgumentException from deeper in the pipeline as user error.
+        // Defence in depth, and UNREACHABLE today -- do not describe it otherwise.
+        // filtersFrom() catches ExportFilters' own guards (including array_is_list(),
+        // which has no validation rule above it), and every begin() guard is
+        // pre-blocked by a rule: blank matter by required+trim+min, oversize by max,
+        // and a divergent tenant is impossible because the filters are built from the
+        // same TenantContext. Kept so a future throw cannot surface as a 500, but it is
+        // not currently exercised by any input.
         } catch (InvalidArgumentException $e) {
             // begin() rejects a blank/oversized matter and a scope that is not the
             // active tenant. The rules above already reject the first; the second
@@ -170,8 +175,10 @@ class ExportsController
             $request->merge(['matter' => trim($raw)]);
         }
 
-        // Every list element carries `min:1` as well as `string`: '' passes `string`,
-        // and ExportFilters rejects empty strings because they reach whereIn() where
+        // Element rules differ by field: actorId is `uuid` (the column's real type),
+        // family is Rule::in(rowFamilies()), and the free-text lists carry min:1 plus
+        // the control-character guard. min:1 matters because '' passes `string` and
+        // ExportFilters rejects empty elements -- they reach whereIn(), where
         // Grammar::parameter() would inline rather than bind them.
         $rules = [
             'from' => ['required', 'date'],
@@ -198,7 +205,7 @@ class ExportsController
             // not answerable to "who pulled this and why".
             $rules['matter'] = [
                 'required', 'string',
-                'min:'.self::MATTER_MIN_LENGTH, 'max:255',
+                'min:'.self::MATTER_MIN_LENGTH, 'max:'.ExportRunRecorder::MATTER_MAX_LENGTH,
                 // A NUL survives trim() (it is stripped only at the ends) and passes
                 // string|min|max, then streams bytes, makes finish() throw when the
                 // outbox payload is written -- so the delivered artifact says
