@@ -2957,9 +2957,12 @@ final class ExportRunRecorder
         $this->hashContext = hash_init('sha256');
         $this->rowCount = 0;
 
+        // tenant_type / tenant_id are deliberately NOT passed: they are absent from
+        // $fillable so BelongsToTenant stamps them from the active context, which the
+        // assertion above has just proved is the scope being exported. Passing them
+        // would be silently discarded, and making them fillable would hand a caller a
+        // forgeable tenant column on an audit record.
         $this->run = ExportRun::query()->create([
-            'tenant_type' => $filters->tenantType,
-            'tenant_id' => $filters->tenantId,
             'actor_id' => $actorId,
             'matter' => $matter,
             'filters_json' => $filters->toArray(),
@@ -3588,6 +3591,9 @@ final class ComplianceExportService
         string $matter,
         bool $includeValues,
     ): StreamedResponse {
+        // begin() BEFORE the StreamedResponse, never inside its callback: it can throw
+        // (bad matter, divergent tenant, already begun), and inside the callback that
+        // would surface after the headers are out instead of as a clean 4xx.
         $recorder = new ExportRunRecorder;
         $run = $recorder->begin($filters, $actorId, $matter, 'json', $includeValues);
 
