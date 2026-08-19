@@ -106,7 +106,11 @@ function sentenceFor(state: string): string {
 }
 
 function isoDay(d: Date): string {
-  return d.toISOString().slice(0, 10);
+  // Local calendar date, not toISOString(): west of UTC after 19:00 the UTC day has
+  // already rolled over, so the default range would show the operator a "today" that
+  // is not theirs. The server clamps with startOfDay/endOfDay, so nothing is lost
+  // either way -- but the dates on screen should be the ones the operator recognises.
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
 }
 
 function defaultRange(): { from: string; to: string } {
@@ -268,10 +272,22 @@ const plugin: PluginModule = {
         id: string,
         label: string,
         key: ListKey,
-        options: Array<{ value: string; label: string }>,
+        offered: Array<{ value: string; label: string }>,
         hint?: string,
-      ) =>
-        e(
+      ) => {
+        // A selection that leaves the facet list must STAY VISIBLE. Facets are
+        // range-scoped, so moving the date range can drop an actor or action the
+        // operator already picked -- and the filter is still applied to both the
+        // coverage query and the download. Rendering only the offered options would
+        // show a WIDER scope than the export actually uses, on the one page whose
+        // whole purpose is telling the operator the true scope before they download.
+        const offeredValues = new Set(offered.map((o) => o.value));
+        const stale = filters[key]
+          .filter((v) => !offeredValues.has(v))
+          .map((v) => ({ value: v, label: `${v} — no longer in this range` }));
+        const options = [...offered, ...stale];
+
+        return e(
           'div',
           { className: 'flex flex-col gap-1', key: id },
           e('label', { htmlFor: id, className: 'text-sm font-medium' }, label),
@@ -288,7 +304,16 @@ const plugin: PluginModule = {
             options.map((o) => e('option', { key: o.value, value: o.value }, o.label)),
           ),
           hint ? e('p', { className: 'text-xs text-gray-500' }, hint) : null,
+          stale.length > 0
+            ? e(
+                'p',
+                { className: 'text-xs text-amber-700', 'data-stale-filter': key },
+                `${stale.length} selected value(s) are no longer offered in this range, `
+                  + 'but are still applied to this export.',
+              )
+            : null,
         );
+      };
 
       const coverageRow = (f: CoverageFamily) =>
         e(
@@ -435,7 +460,7 @@ const plugin: PluginModule = {
               type: 'text',
               required: true,
               value: matter,
-              maxLength: 200,
+              maxLength: 255,
               placeholder: 'e.g. FTC annual review',
               onChange: (ev: any) => setMatter(String((ev.target as HTMLInputElement).value)),
               className: 'rounded border px-2 py-1 text-sm',

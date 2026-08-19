@@ -410,3 +410,32 @@ describe('failure reporting', () => {
     expect(screen.getByTestId('vbce-error').textContent).toMatch(/tenant scope/i);
   });
 });
+
+it('keeps a selected filter visible after it leaves the facet list', async () => {
+  // Facets are range-scoped, so moving the range can drop an action the operator
+  // already picked -- while the filter is still applied to the coverage query AND the
+  // download. Rendering only the offered options would show a WIDER scope than the
+  // export actually uses, on the one page whose purpose is telling the operator the
+  // true scope before they download.
+  mockFilters({ actions: ['delete', 'create'] });
+  await mountPlugin();
+
+  const select = screen.getByLabelText(/^action$/i) as HTMLSelectElement;
+  (Array.from(select.options).find((o) => o.value === 'delete') as HTMLOptionElement).selected = true;
+  await act(async () => {
+    fireEvent.change(select);
+  });
+
+  // The next facet payload no longer offers 'delete'.
+  mockFilters({ actions: ['create'] });
+  const from = screen.getByLabelText(/^from$/i) as HTMLInputElement;
+  await act(async () => {
+    fireEvent.change(from, { target: { value: '2026-02-01' } });
+  });
+
+  const after = screen.getByLabelText(/^action$/i) as HTMLSelectElement;
+  const values = Array.from(after.options).map((o) => o.value);
+
+  expect(values).toContain('delete');
+  expect(document.querySelector('[data-stale-filter="action"]')).not.toBeNull();
+});
