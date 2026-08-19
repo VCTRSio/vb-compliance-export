@@ -4435,6 +4435,7 @@ use App\Support\TenantContext;
 use Carbon\Carbon;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
+use Illuminate\Validation\Rule;
 use Illuminate\Validation\ValidationException;
 use Symfony\Component\HttpFoundation\StreamedResponse;
 use Vctrs\Plugins\VbComplianceExport\Compliance\ComplianceExportService;
@@ -4518,22 +4519,33 @@ class ExportsController
 
     private function filtersFrom(Request $request, bool $requireMatter): ExportFilters
     {
+        // Every rule below has a matching throw in ExportFilters or ExportRunRecorder.
+        // Validating first turns each of those into a clean 422 that names the offending
+        // value, instead of an uncaught InvalidArgumentException surfacing as a 500.
         $rules = [
             'from' => ['required', 'date'],
             'to' => ['required', 'date'],
             'actorId' => ['sometimes', 'array'],
-            'actorId.*' => ['string'],
+            'actorId.*' => ['string', 'min:1'],
             'action' => ['sometimes', 'array'],
-            'action.*' => ['string'],
+            'action.*' => ['string', 'min:1'],
             'resourceType' => ['sometimes', 'array'],
-            'resourceType.*' => ['string'],
+            'resourceType.*' => ['string', 'min:1'],
             'family' => ['sometimes', 'array'],
-            'family.*' => ['string'],
+            // Constrained to rowFamilies(): access_controls is a memberships snapshot
+            // and activity_monitoring a derived cross-cut, so neither can filter rows
+            // and ExportFilters rejects both.
+            'family.*' => ['string', Rule::in(ControlFamilyMap::rowFamilies())],
         ];
 
         if ($requireMatter) {
             // Chain of custody requires a stated purpose; an unlabelled extract is
             // not answerable to "who pulled this and why".
+            // Trimmed before validation, so a whitespace-only label is rejected here
+            // rather than by begin()'s own guard. NOTE: the floor now lives in two
+            // places -- this rule and ExportRunRecorder::begin() -- and they must move
+            // together.
+            $request->merge(['matter' => trim((string) $request->input('matter'))]);
             $rules['matter'] = ['required', 'string', 'min:3', 'max:255'];
         }
 
