@@ -278,11 +278,17 @@ table.
   platform-generated). **It becomes reachable the day an audited model uses a user-supplied
   primary key.** `changed_fields` (column names) and `values` (always prefixed `<field>: `)
   are safe by construction. Treat this as a standing constraint on what may be audited.
-- **staff-hub training records are audited on creation only** — `update()` writes no audit row,
-  so a completion date can be backdated invisibly. The other sources in the family (training
-  modules, OEM certifications) **do** audit updates. Disclosed in the coverage caveats, and
-  scoped that way since the final review; do not restate it as a claim about all training
-  records. (Task 5.)
+- **staff-hub training records have TWO audit gaps.** (a) Records entered through the staff-hub
+  screen are audited on creation only — `update()` writes no audit row, so a completion date can
+  be backdated invisibly. (b) A completion recorded automatically by the training module writes
+  **no audit event at all**: `TrainingController` → `StaffDirectory::recordTrainingCompletion`
+  upserts with no audit reference, and `StaffHubTrainingRecord` is in neither `AuditableRegistry`
+  nor the allowlist. Both plugins are in-tree and enabled by default, so (b) is the MAJORITY
+  path — and because it upserts, a second completion silently overwrites the first. The other
+  sources in the family (training modules, OEM certifications) **do** audit updates. Both gaps
+  are disclosed in the emitted caveat and in README §5; do not restate this as "training records
+  are audited on creation only", which is true of one entry path for one source. (Task 5; gap
+  (b) found by the closing review.)
 - **`values` is a JSON array, not an object, when it is empty or keyed only numerically.**
   PHP canonicalises integer-like array keys to `int`, so `json_encode` emits `[]` / a list. It
   is a consumer contract on the artifact of record and it is not going to be caught by a
@@ -411,8 +417,10 @@ table.
   Windows would otherwise render mojibake on every line.
 - **`occurredAt` truncated to the second** — closed in `cfdbf1f`; it now formats
   `Y-m-d\TH:i:s.uP`, so two events 800 ms apart no longer export identically.
-- **`/runs` gave no signal that the chain was partial** — closed in `cfdbf1f` on the server
-  (`total` + `hasMore`). Still open in the UI, which ignores both. See above.
+- **`/runs` gave no signal that the chain was partial** — closed in `cfdbf1f` on the SERVER
+  (`total` + `hasMore`). **The UI half is still open** and is listed again under "Open, carried
+  forward" below, because `ui/entry.tsx` reads only `runs` and so still shows no partial-chain
+  signal to a human reading the table it labels "the chain-of-custody ledger".
 - **The CSV escape rationale was wrong in the docs** — the trailing-backslash story was the
   mild case, not the corruption. Corrected in `CsvWriter`'s docblock, the README and §6 above.
   The argument itself was always right.
@@ -423,6 +431,9 @@ table.
 These are latent or accepted rather than fixed. They are listed separately from the resolved
 set above precisely so the next engineer does not read them as closed.
 
+- **The `/runs` partial-chain signal is server-side only.** `total` and `hasMore` are returned
+  but `ui/entry.tsx` ignores them, so the run-history table still silently shows the newest 50
+  of however many exist, under a heading calling it the chain-of-custody ledger.
 - **`ExportRunRecorder::finish()` updates the ledger, then announces the feed event.** They share
   one transaction, but a listener that throws would leave a certified run with no feed entry —
   defeating the "a bulk PII extract is never invisible to other admins" requirement. No listener

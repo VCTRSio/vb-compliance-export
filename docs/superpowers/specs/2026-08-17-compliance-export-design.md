@@ -171,9 +171,11 @@ platform emits is `create`, `update`, `delete`, `read`, `training.record` — no
    `<prefix>.admin.softDelete`, but the two exceptions fail in *different* ways: `VaultApiController.php:542` tags
    `vault.delete` — a real procedure that simply does not match the admin pattern — while
    `vb-oem-cert/.../CertificationController.php:298` tags nothing at all, so its procedure
-   falls back to `'update'`. A procedure-only rule would silently miss both. `ControlFamilyMap::isSoftRemoval()` therefore returns true when the procedure
-   ends in `.admin.softDelete` **or** `deleted_at` transitions from null to set. Direction
-   matters: the reverse transition is `restoreSoftDeleted()`, which is not a removal.
+   falls back to `'update'`. A procedure-only rule would silently miss both. `ControlFamilyMap::isSoftRemoval()` therefore
+   returns true when the procedure ends in `.admin.softDelete` — **unless the payload
+   contradicts it**, i.e. `after` explicitly carries `deleted_at => null` — **or** when
+   `deleted_at` transitions from null to set. Direction matters: the reverse transition is
+   `restoreSoftDeleted()`, which is not a removal.
 
    The two are reported as **separate families**, both citing §314.4(c)(6). A soft delete is
    not disposal — the data is fully present and restorable, so counting it as disposal would

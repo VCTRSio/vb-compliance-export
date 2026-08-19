@@ -100,7 +100,8 @@ final class CoverageReporter
         .'and therefore do not appear here at all.';
 
     private const PERSONNEL_CAVEAT = 'Training records cover onboarding, OEM certification, '
-        .'compliance, product and safety training. They are not specifically '
+        .'compliance, product, safety and custom training, plus the generic '
+        .'platform_training value written by the automated path described below. They are not specifically '
         .'information-security awareness training, and the platform records no field '
         .'distinguishing which is which. Staff-hub training records are audited only when '
         .'entered through the staff-hub screen, and even then only on creation: a later '
