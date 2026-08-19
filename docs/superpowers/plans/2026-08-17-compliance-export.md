@@ -4985,7 +4985,11 @@ Expected: react appears only as an external import specifier, never bundled. If 
 
 ```bash
 git -C /home/carmelo/Work/VCTRS/vctrbase-php status --porcelain
-git add ui dist
+git add ui
+# NOT `git add dist` -- /dist/ is gitignored by design and vb-gratitude does not
+# track it either. Both .github/workflows/release.yml and scripts/build-zip.sh run
+# `npm run build` themselves, so the bundle in a release artifact is always built
+# from the committed source rather than from a checked-in copy that could drift.
 git commit -m "feat(ui): filter form, live coverage panel, gated values checkbox, run history"
 ```
 
