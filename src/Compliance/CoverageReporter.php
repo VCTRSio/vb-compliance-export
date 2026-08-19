@@ -244,6 +244,14 @@ final class CoverageReporter
             return false;
         }
 
+        // Access controls is a memberships SNAPSHOT, not an event stream, so an action
+        // filter cannot narrow it. Marking it excluded would contradict Task 7, which
+        // overwrites the row with the roster size -- a non-zero count sitting beside a
+        // state saying the scope excluded it.
+        if ($family === ControlFamilyMap::ACCESS_CONTROLS) {
+            return true;
+        }
+
         if ($filters->actions === []) {
             return true;
         }
