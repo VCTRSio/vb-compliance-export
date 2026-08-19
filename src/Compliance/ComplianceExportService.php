@@ -34,6 +34,20 @@ final class ComplianceExportService
     }
 
     /**
+     * Distinct filter options for the UI's selects.
+     *
+     * Delegated rather than reached for directly by the controller: AuditEventReader
+     * is the plugin's only read seam onto audit_events, and keeping the controller on
+     * this side of the service is what keeps that true.
+     *
+     * @return array{actions: array<int, string>, resourceTypes: array<int, string>, actorIds: array<int, string>}
+     */
+    public function facets(ExportFilters $filters): array
+    {
+        return $this->reader->facets($filters);
+    }
+
+    /**
      * The ONLY place the coverage report is assembled.
      *
      * Both the preview endpoint and the streamed artifact go through here. An earlier
