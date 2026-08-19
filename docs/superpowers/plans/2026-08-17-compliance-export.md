@@ -2045,9 +2045,9 @@ git commit -m "feat(compliance): AuditEventReader keyset seam - tenant-scoped, n
 **Interfaces:**
 - Consumes: `ControlFamilyMap` (Task 2), `AuditEventReader::aggregate()` (Task 4).
 - Produces:
-  - `CoverageReporter::report(array $aggregate): array` returning
-    `['families' => array<int, array{key: string, label: string, citation: string, state: string, count: int, caveat: string|null}>, 'notEvidenceable' => array<int, array{citation: string, subject: string, reason: string}>, 'platformGaps' => array<int, string>]`
-  - Constants `STATE_POPULATED = 'populated'`, `STATE_EMPTY_SOURCE_PRESENT = 'empty_source_present'`, `STATE_SOURCE_NOT_INSTALLED = 'source_not_installed'`
+  - `CoverageReporter::report(array $aggregate, ?array $installedTables = null, ?ExportFilters $filters = null): array` returning
+    `['families' => array<int, array{key: string, label: string, citation: string, state: string, count: int, caveat: string|null, crossCut: bool}>, 'notEvidenceable' => array<int, array{citation: string, subject: string, reason: string}>, 'platformGaps' => array<int, string>]`
+  - Constants `STATE_POPULATED`, `STATE_EMPTY_SOURCE_PRESENT`, `STATE_SOURCE_NOT_INSTALLED`, `STATE_EXCLUDED_BY_FILTER`
 
 - [ ] **Step 1: Write the failing test**
 
@@ -2058,8 +2058,10 @@ Create `tests/Feature/CoverageReporterTest.php`:
 declare(strict_types=1);
 
 use App\Audit\AuditableRegistry;
+use Carbon\Carbon;
 use Vctrs\Plugins\VbComplianceExport\Compliance\ControlFamilyMap as M;
 use Vctrs\Plugins\VbComplianceExport\Compliance\CoverageReporter as C;
+use Vctrs\Plugins\VbComplianceExport\Compliance\ExportFilters;
 
 afterEach(function () {
     AuditableRegistry::flush();
@@ -2072,7 +2074,8 @@ function familyState(array $report, string $key): array
 
 it('reports a family with rows as populated', function () {
     $report = (new C)->report([
-        ['actor_id' => 'a', 'resource_type' => 'inventory_vehicles', 'action' => 'update', 'total' => 3],
+        ['actor_id' => 'a', 'resource_type' => 'inventory_vehicles', 'action' => 'update',
+            'is_soft_removal' => false, 'total' => 3],
     ]);
 
     $f = familyState($report, M::CHANGE_MANAGEMENT);
@@ -2123,13 +2126,75 @@ it('declares every not-evidenceable control family', function () {
     }
 });
 
-it('declares the four platform gaps', function () {
+it('declares the five platform gaps', function () {
     $gaps = implode(' ', (new C)->report([])['platformGaps']);
 
     expect($gaps)->toContain('authentication');
     expect($gaps)->toContain('IP');
     expect($gaps)->toContain('customer');
     expect($gaps)->toContain('retention');
+    expect($gaps)->toContain('impersonat');
+});
+
+it('reports a family the scope excluded as excluded_by_filter, not as empty', function () {
+    // Exclusion is not absence. Under actions=[create,update] the disposal family has
+    // no rows -- but saying "the source is installed and nothing happened" about
+    // deletions that were deliberately filtered out is a false statement under
+    // 314.4(c)(6), and it gets signed and ledgered.
+    $filters = new ExportFilters(
+        'rooftop', '11111111-1111-1111-1111-111111111111',
+        Carbon::parse('2026-01-01'), Carbon::parse('2026-12-31'),
+        [], ['create', 'update'],
+    );
+
+    $report = (new C)->report([], null, $filters);
+
+    expect(familyState($report, M::SECURE_DISPOSAL)['state'])->toBe(C::STATE_EXCLUDED_BY_FILTER);
+    // Change management IS reachable under that scope, so it stays a genuine gap.
+    expect(familyState($report, M::CHANGE_MANAGEMENT)['state'])->toBe(C::STATE_EMPTY_SOURCE_PRESENT);
+});
+
+it('does not mark a family excluded when no filter narrows it', function () {
+    $report = (new C)->report([]);
+
+    foreach ($report['families'] as $family) {
+        expect($family['state'])->not->toBe(C::STATE_EXCLUDED_BY_FILTER);
+    }
+});
+
+it('probes the real source of sensitive-data access, not its routing overrides', function () {
+    // Its only writer platform-wide is staff-hub's viewEmployeePII, and it has no
+    // override tables -- so the old short-circuit claimed "source installed" on a host
+    // without staff-hub, for the highest-stakes family in the report.
+    AuditableRegistry::flush();
+
+    expect(familyState((new C)->report([]), M::SENSITIVE_DATA_ACCESS)['state'])
+        ->toBe(C::STATE_SOURCE_NOT_INSTALLED);
+
+    expect(familyState((new C)->report([], ['staff_hub_employees']), M::SENSITIVE_DATA_ACCESS)['state'])
+        ->toBe(C::STATE_EMPTY_SOURCE_PRESENT);
+});
+
+it('does not call personnel training uninstrumented when staff-hub is present', function () {
+    // staff_hub_training_records is NEVER in AuditableRegistry -- its rows come from a
+    // hand-written AuditEvent::create, not AuditObserver. Probing it returned a false
+    // "not instrumented", the direction that excuses a dealer with no training records.
+    expect(familyState((new C)->report([], ['staff_hub_employees']), M::PERSONNEL_TRAINING)['state'])
+        ->toBe(C::STATE_EMPTY_SOURCE_PRESENT);
+});
+
+it('marks activity monitoring as a cross-cut so its count is not summed', function () {
+    // Its total is the sum of every other family, so a regulator adding the count
+    // column would otherwise get twice the true event total.
+    $report = (new C)->report([]);
+
+    expect(familyState($report, M::ACTIVITY_MONITORING)['crossCut'])->toBeTrue();
+    expect(familyState($report, M::CHANGE_MANAGEMENT)['crossCut'])->toBeFalse();
+});
+
+it('discloses that training records are audited on creation only', function () {
+    expect(familyState((new C)->report([]), M::PERSONNEL_TRAINING)['caveat'])
+        ->toContain('ON CREATION ONLY');
 });
 
 it('distinguishes secure disposal from record removal in its caveats', function () {
@@ -2183,6 +2248,44 @@ final class CoverageReporter
     public const STATE_POPULATED = 'populated';
     public const STATE_EMPTY_SOURCE_PRESENT = 'empty_source_present';
     public const STATE_SOURCE_NOT_INSTALLED = 'source_not_installed';
+    public const STATE_EXCLUDED_BY_FILTER = 'excluded_by_filter';
+
+    /**
+     * Which INSTALLED tables actually feed each family, for the coverage probe.
+     *
+     * Deliberately NOT ControlFamilyMap::overrideTables(). That answers "which tables
+     * route TO this family", which is a different question from "what source FEEDS
+     * this family", and using it produced two wrong answers:
+     *
+     *  - sensitive_data_access has no override tables, so it short-circuited to
+     *    "source installed, nothing happened" -- but its ONLY writer platform-wide is
+     *    staff-hub's viewEmployeePII (EmployeeController:236 and :275). On a host
+     *    without staff-hub the highest-stakes family asserted a source it never checked.
+     *  - staff_hub_training_records is NEVER in AuditableRegistry: its rows come from a
+     *    hand-written AuditEvent::create in TrainingRecordController, not from
+     *    AuditObserver. Probing it returned a false "not instrumented" -- the direction
+     *    that conveniently excuses a dealer with no training records.
+     *
+     * So each family names the tables whose PRESENCE IN THE REGISTRY is evidence its
+     * source is installed. A family absent from this map is action-derived: auditing
+     * itself is its source and it is always instrumented.
+     *
+     * @var array<string, array<int, string>>
+     */
+    private const SOURCE_PROBE_TABLES = [
+        ControlFamilyMap::SENSITIVE_DATA_ACCESS => ['staff_hub_employees'],
+        ControlFamilyMap::PERSONNEL_TRAINING => [
+            'staff_hub_employees',   // proxy for staff-hub, which writes training rows
+            'training_modules',
+            'oem_cert_staff_certifications',
+            'oem_cert_requirements',
+        ],
+        ControlFamilyMap::SERVICE_PROVIDER_OVERSIGHT => [
+            'vendor_profiles',
+            'vendor_documents',
+            'vendor_credentials',
+        ],
+    ];
 
     private const ACTIVITY_CAVEAT = 'Activity monitoring covers record mutations across '
         .'audited resources, plus employee-PII view events where the staff-hub plugin is '
@@ -2210,7 +2313,10 @@ final class CoverageReporter
     private const PERSONNEL_CAVEAT = 'Training records cover onboarding, OEM certification, '
         .'compliance, product and safety training. They are not specifically '
         .'information-security awareness training, and the platform records no field '
-        .'distinguishing which is which.';
+        .'distinguishing which is which. Training records are audited ON CREATION ONLY: '
+        .'later edits to a record, including a change of completion date, produce no '
+        .'audit event, so this section evidences that records were entered and not that '
+        .'they have remained unaltered.';
 
     /** @var array<int, array{citation: string, subject: string, reason: string}> */
     private const NOT_EVIDENCEABLE = [
@@ -2238,8 +2344,8 @@ final class CoverageReporter
 
     /** @var array<int, string> */
     private const PLATFORM_GAPS = [
-        'No authentication trail exists. Logins, logouts and failed sign-in attempts are '
-            .'not recorded anywhere in the platform.',
+        'No authentication trail exists. This application writes no login, logout or '
+            .'failed sign-in record, and none appears in the audit log.',
         'No network or session origin is recorded: no IP address and no user agent. '
             .'The audit table has ip_address and user_agent columns, but nothing writes '
             .'them, so they are always empty.',
@@ -2248,23 +2354,33 @@ final class CoverageReporter
         'Scheduled retention enforcement is invisible. Retention purges delete through the '
             .'query builder, which fires no model events and therefore writes no audit row, '
             .'so no evidence of retention enforcement appears in this export.',
+        'Impersonation is not recorded. The audit table has is_impersonated and '
+            .'impersonated_by columns, but nothing writes them, so this export cannot '
+            .'show whether an action was performed by an administrator acting as another '
+            .'user.',
     ];
 
     /**
-     * @param  array<int, array{actor_id: string|null, resource_type: string|null, action: string, is_soft_removal?: bool, total: int}>  $aggregate
+     * @param  array<int, array{actor_id: string|null, resource_type: string|null, action: string, is_soft_removal: bool, total: int}>  $aggregate
      * @param  array<int, string>|null  $installedTables  test seam; defaults to the live registry
      * @return array{families: array<int, array{key: string, label: string, citation: string, state: string, count: int, caveat: string|null}>, notEvidenceable: array<int, array{citation: string, subject: string, reason: string}>, platformGaps: array<int, string>}
      */
-    public function report(array $aggregate, ?array $installedTables = null): array
-    {
+    public function report(
+        array $aggregate,
+        ?array $installedTables = null,
+        ?ExportFilters $filters = null,
+    ): array {
         $counts = [];
         foreach ($aggregate as $row) {
             $family = ControlFamilyMap::familyFor(
                 $row['resource_type'],
                 $row['action'],
-                // Live aggregate() rows always carry the flag; the ?? keeps a
-                // hand-built fixture from fataling on an undefined key.
-                $row['is_soft_removal'] ?? false,
+                // NOT defaulted. Live aggregate() rows always carry the flag, so a
+                // default could only fire off the live path -- and it would silently
+                // misfile every soft removal as change management, the exact
+                // distinction this plugin exists to draw. A loud failure is the safer
+                // one for a legal artifact; fixtures must supply the key.
+                $row['is_soft_removal'],
             );
             $counts[$family] = ($counts[$family] ?? 0) + $row['total'];
         }
@@ -2283,7 +2399,8 @@ final class CoverageReporter
                 'key' => $key,
                 'label' => ControlFamilyMap::label($key),
                 'citation' => ControlFamilyMap::citation($key),
-                'state' => $this->stateFor($key, $count, $installedTables),
+                'state' => $this->stateFor($key, $count, $installedTables, $filters),
+                'crossCut' => $key === ControlFamilyMap::ACTIVITY_MONITORING,
                 'count' => $count,
                 'caveat' => $this->caveatFor($key),
             ];
@@ -2299,17 +2416,29 @@ final class CoverageReporter
     /**
      * @param  array<int, string>|null  $installedTables
      */
-    private function stateFor(string $family, int $count, ?array $installedTables): string
-    {
+    private function stateFor(
+        string $family,
+        int $count,
+        ?array $installedTables,
+        ?ExportFilters $filters,
+    ): string {
         if ($count > 0) {
             return self::STATE_POPULATED;
         }
 
-        $required = ControlFamilyMap::overrideTables($family);
+        // Exclusion is not absence. An operator exporting with actions=[create,update]
+        // would otherwise make secure_disposal read "the source is installed and
+        // nothing happened in range" under 314.4(c)(6) -- for deletions that DID
+        // happen and were filtered out. Checked before the source probe, because a
+        // family the scope could not have populated says nothing about its source.
+        if ($filters !== null && ! $this->reachableUnderFilters($family, $filters)) {
+            return self::STATE_EXCLUDED_BY_FILTER;
+        }
 
-        // Families with no override tables (change management, disposal, activity
-        // monitoring, unclassified) are action-derived: auditing itself is their
-        // source, so they are always instrumented.
+        $required = self::SOURCE_PROBE_TABLES[$family] ?? [];
+
+        // A family with no probe tables is action-derived: auditing itself is its
+        // source, so it is always instrumented.
         if ($required === []) {
             return self::STATE_EMPTY_SOURCE_PRESENT;
         }
@@ -2321,6 +2450,38 @@ final class CoverageReporter
         }
 
         return self::STATE_SOURCE_NOT_INSTALLED;
+    }
+
+    /**
+     * Could the active scope have produced a row in this family at all?
+     *
+     * Conservative: only reports unreachable when the filter DEMONSTRABLY excludes the
+     * family. A false "excluded" would hide a genuine gap, which is the worse error.
+     */
+    private function reachableUnderFilters(string $family, ExportFilters $filters): bool
+    {
+        if ($filters->families !== [] && ! in_array($family, $filters->families, true)) {
+            return false;
+        }
+
+        if ($filters->actions === []) {
+            return true;
+        }
+
+        foreach ($filters->actions as $action) {
+            foreach ([true, false] as $isSoftRemoval) {
+                if (ControlFamilyMap::familyFor(null, $action, $isSoftRemoval) === $family) {
+                    return true;
+                }
+                foreach (ControlFamilyMap::overrideTables($family) as $table) {
+                    if (ControlFamilyMap::familyFor($table, $action, $isSoftRemoval) === $family) {
+                        return true;
+                    }
+                }
+            }
+        }
+
+        return false;
     }
 
     /**
@@ -3100,11 +3261,19 @@ final class ComplianceExportService
     /** @return array<string, mixed> */
     public function coverage(ExportFilters $filters): array
     {
-        $report = $this->coverageReporter->report($this->reader->aggregate($filters));
+        $report = $this->coverageReporter->report(
+            $this->reader->aggregate($filters),
+            null,
+            $filters, // so an excluded family reads excluded_by_filter, not "nothing happened"
+        );
 
         $roster = $this->rosterReader->roster($filters->tenantType, $filters->tenantId);
 
         // Keep the preview honest about the one family the aggregate cannot see.
+        // BOTH count and state must be overwritten: a count with the untouched
+        // empty_source_present state is a self-contradicting row, and leaving both
+        // untouched publishes "Access controls - 0" on a host that necessarily has
+        // role assignments.
         foreach ($report['families'] as $i => $family) {
             if ($family['key'] === ControlFamilyMap::ACCESS_CONTROLS) {
                 $report['families'][$i]['count'] = count($roster);
@@ -3127,7 +3296,7 @@ final class ComplianceExportService
         $run = $recorder->begin($filters, $actorId, $matter, 'json', $includeValues);
 
         $aggregate = $this->reader->aggregate($filters);
-        $coverage = $this->coverageReporter->report($aggregate);
+        $coverage = $this->coverageReporter->report($aggregate, null, $filters);
         $roster = $this->rosterReader->roster($filters->tenantType, $filters->tenantId);
 
         $writer = new JsonBundleWriter(new RedactionPolicy($includeValues), $recorder);
