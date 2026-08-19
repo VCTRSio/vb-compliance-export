@@ -3456,11 +3456,20 @@ final class JsonBundleWriter
         //    matters.
         $this->started = true;
 
-        $out('{"header":'.$this->json($header + [
+        // array_merge, NOT `+`. The computed disclosure stamp must WIN over anything
+        // the caller passed: under `+` a caller-supplied valuesIncluded:false would
+        // survive on a full-value extract, forging the disclosure stamp on a legal
+        // document.
+        $out('{"header":'.$this->json(array_merge($header, [
             'tenantType' => $filters->tenantType,
             'tenantId' => $filters->tenantId,
             'filters' => $filters->toArray(),
-        ]));
+            'valuesIncluded' => $this->redaction->includesAllValues(),
+            // A bare valuesIncluded:false understates an export that still emits the
+            // reviewed non-PII allowlist, so the machine-readable level is stamped
+            // alongside the boolean rather than left to be inferred from it.
+            'valueDisclosure' => $this->redaction->disclosureLevel(),
+        ])));
 
         $out(',"coverage":'.$this->json($coverage));
 
@@ -3695,7 +3704,7 @@ final class ComplianceExportService
         $coverage = $this->coverageFor($filters, $aggregate, $roster);
 
         $response = new StreamedResponse(function () use (
-            $writer, $filters, $coverage, $roster, $aggregate, $recorder, $run
+            $writer, $filters, $coverage, $roster, $aggregate, $recorder, $run, $matter
         ): void {
             $emit = static function (string $chunk): void {
                 echo $chunk;
