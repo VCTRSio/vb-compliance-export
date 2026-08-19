@@ -143,6 +143,71 @@ it('does not fabricate a change from the observer cast asymmetry', function () {
     expect($out['values'])->toBe([]);
 });
 
+it('does not fabricate a change from a date cast', function () {
+    // A 'date' cast renders midnight-UTC ISO while the raw column is a bare date.
+    // Live on staff_hub_employees (hire_date, termination_date, probation_ends_at)
+    // and inventory_vehicles.date_in_stock.
+    $out = (new RedactionPolicy(false))->apply(
+        ['hire_date' => '2026-08-19T00:00:00.000000Z', 'phone' => '555-0100'],
+        ['hire_date' => '2026-08-19', 'phone' => '555-0199'],
+    );
+
+    expect($out['changed_fields'])->toBe(['phone']);
+});
+
+it('does not fabricate a change from an array or json cast', function () {
+    // getOriginal() decodes a json cast; getAttributes() returns the encoded string.
+    // Live on context_records.body_json, which is on core's own audit allowlist.
+    $out = (new RedactionPolicy(false))->apply(
+        ['body_json' => ['state' => 'active', 'by' => 'hr@acme.test'], 'title' => 'a'],
+        ['body_json' => '{"by":"hr@acme.test","state":"active"}', 'title' => 'b'],
+    );
+
+    expect($out['changed_fields'])->toBe(['title']);
+});
+
+it('withholds a json payload arriving as a raw string on an allowlisted field', function () {
+    // The raw side of a json cast is a SHORT STRING, so a length check alone would
+    // emit the whole payload verbatim under the redacted default.
+    $out = (new RedactionPolicy(false))->apply(
+        ['status' => ['state' => 'active']],
+        ['status' => '{"state":"terminated","note":"hr@acme.test"}'],
+    );
+
+    expect($out['values']['status']['after'])->toBe(['withheld' => 'json']);
+});
+
+it('does not mask a real change in a high-precision number', function () {
+    // Canonicalising through (string)(0 + $v) would silently equate these, which is
+    // evidence suppression rather than a formatting collapse.
+    $p = new RedactionPolicy(false);
+
+    expect($p->apply(['n' => '10000000000000000001'], ['n' => '10000000000000000002'])['changed_fields'])
+        ->toBe(['n']);
+    expect($p->apply(['n' => '0.1'], ['n' => '0.10000000000000001'])['changed_fields'])
+        ->toBe(['n']);
+    // But a decimal-cast round trip is still not a change.
+    expect($p->apply(['n' => '50000'], ['n' => '50000.0'])['changed_fields'])->toBe([]);
+});
+
+it('does not mask a sub-second timestamp change', function () {
+    $out = (new RedactionPolicy(false))->apply(
+        ['deleted_at' => '2026-08-19 13:32:31.100000'],
+        ['deleted_at' => '2026-08-19 13:32:31.900000'],
+    );
+
+    expect($out['changed_fields'])->toBe(['deleted_at']);
+});
+
+it('does not treat a date-shaped but invalid string as a date', function () {
+    $out = (new RedactionPolicy(false))->apply(
+        ['at' => '2026-13-45 99:99:99'],
+        ['at' => '2026-13-46 99:99:99'],
+    );
+
+    expect($out['changed_fields'])->toBe(['at']);
+});
+
 it('does not fabricate a change from datetime formatting', function () {
     // The same instant renders as "2026-08-19T13:32:31.000000Z" through a datetime
     // cast and "2026-08-19 13:32:31" raw. deleted_at is allowlisted, so this would

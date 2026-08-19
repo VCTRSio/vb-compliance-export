@@ -107,17 +107,25 @@ final class RedactionPolicy
      *
      * NOT `===`, and that is load-bearing. AuditObserver::updated() passes
      * $model->getOriginal() as before and $model->getAttributes() as after, and those
-     * are NOT symmetric: getOriginal() runs every attribute through transformModelValue()
-     * (casts + accessors) while getAttributes() returns the raw attribute array. So a
-     * model with `'is_active' => 'boolean'` yields before `true` and after `1` on an
-     * update that never touched the column, and datetimes render as
-     * "2026-08-19T13:32:31.000000Z" versus "2026-08-19 13:32:31".
+     * are NOT symmetric: getOriginal() runs every attribute through
+     * transformModelValue() (casts + accessors) while getAttributes() returns the raw
+     * attribute array. Every cast therefore produces a spurious delta:
      *
-     * Under `===` those read as changes. Because `is_active`, `status` and `deleted_at`
-     * are allowlisted, the fabricated deltas would ship WITH VALUES straight into the
-     * deprovisioning and record-removal families -- telling a regulator an employee was
-     * deactivated on an update that only corrected a phone number. Fabricating evidence
-     * is worse than withholding it.
+     *   'boolean'      true                          vs  1
+     *   'datetime'     "2026-08-19T13:32:31.000000Z" vs  "2026-08-19 13:32:31"
+     *   'date'         "2026-08-19T00:00:00.000000Z" vs  "2026-08-19"
+     *   'array'/'json' ['state' => 'active']         vs  '{"state":"active"}'
+     *   'integer'      3                             vs  "3"
+     *
+     * Under `===` all five read as changes on an update that touched none of them.
+     * Because is_active, status and deleted_at are allowlisted, those fabricated
+     * deltas would ship WITH VALUES into the deprovisioning and record-removal
+     * families -- telling a regulator an employee was deactivated on an edit that
+     * only corrected a phone number. Fabricating evidence is worse than withholding it.
+     *
+     * Rather than special-case each cast, both sides are reduced to a canonical token
+     * and compared. A new cast flavour is then handled by construction rather than by
+     * remembering to add a branch.
      *
      * null is deliberately never equivalent to a non-null value: "unknown" and "false"
      * are different facts, and collapsing them would mask a real change.
@@ -132,57 +140,148 @@ final class RedactionPolicy
             return false;
         }
 
-        if (is_array($a) || is_array($b)) {
-            // Loose compare: key order differs between a cast round-trip and the raw
-            // attribute, but keys and values must still match.
-            return is_array($a) && is_array($b) && $a == $b;
-        }
-
-        if (is_bool($a) || is_bool($b)) {
-            $ba = self::boolish($a);
-
-            return $ba !== null && $ba === self::boolish($b);
-        }
-
-        if (is_numeric($a) && is_numeric($b)) {
-            return (string) (0 + $a) === (string) (0 + $b);
-        }
-
-        if (is_string($a) && is_string($b)) {
-            $ta = self::asTimestamp($a);
-            $tb = self::asTimestamp($b);
-
-            if ($ta !== null && $tb !== null) {
-                return $ta === $tb;
-            }
-        }
-
-        return false;
-    }
-
-    /** Canonical 0/1 for the handful of forms a boolean column round-trips as. */
-    private static function boolish(mixed $v): ?int
-    {
-        return match (true) {
-            $v === true, $v === 1, $v === '1' => 1,
-            $v === false, $v === 0, $v === '0' => 0,
-            default => null,
-        };
+        return self::canonical($a) === self::canonical($b);
     }
 
     /**
-     * Parse only strings that actually look like a date, so "1" is never read as a
-     * timestamp. Returns a Unix instant, or null when the string is not date-shaped.
+     * Reduce a payload value to a comparable token. The `n:` / `t:` / `j:` / `s:`
+     * prefixes keep the spaces disjoint, so a string "1" and a number 1 collapse
+     * together (a boolean cast round-trip) while the string "true" stays distinct.
      */
-    private static function asTimestamp(string $v): ?int
+    private static function canonical(mixed $v): string
     {
-        if (preg_match('/^\d{4}-\d{2}-\d{2}[ T]/', $v) !== 1) {
+        // Booleans canonicalise INTO the numeric space so a 'boolean' cast (true)
+        // matches its raw column value (1 or "1").
+        if (is_bool($v)) {
+            return 'n:'.($v ? '1' : '0');
+        }
+
+        if (is_int($v) || is_float($v)) {
+            return 'n:'.(self::canonicalNumber((string) $v) ?? (string) $v);
+        }
+
+        if (is_array($v)) {
+            return 'j:'.self::canonicalJson($v);
+        }
+
+        if (is_string($v)) {
+            $decoded = self::decodeStructured($v);
+            if ($decoded !== null) {
+                return 'j:'.self::canonicalJson($decoded);
+            }
+
+            $timestamp = self::canonicalTimestamp($v);
+            if ($timestamp !== null) {
+                return 't:'.$timestamp;
+            }
+
+            $number = self::canonicalNumber($v);
+            if ($number !== null) {
+                return 'n:'.$number;
+            }
+
+            return 's:'.$v;
+        }
+
+        return 'o:'.gettype($v);
+    }
+
+    /**
+     * Decode a JSON object/array string, so an 'array'/'json' cast (decoded) compares
+     * equal to its raw column value (the encoded string). Only `{`/`[` payloads are
+     * considered -- "123" and "\"abc\"" are valid JSON but are not structures, and
+     * treating them as such would collide with the numeric and string spaces.
+     *
+     * @return array<mixed>|null
+     */
+    private static function decodeStructured(string $v): ?array
+    {
+        $trimmed = ltrim($v);
+        if ($trimmed === '' || ($trimmed[0] !== '{' && $trimmed[0] !== '[')) {
             return null;
         }
 
-        $ts = strtotime($v);
+        $decoded = json_decode($v, true);
 
-        return $ts === false ? null : $ts;
+        return is_array($decoded) ? $decoded : null;
+    }
+
+    /**
+     * Stable JSON for a structure, recursively key-sorted so that a decoded cast and a
+     * raw encoded string compare equal regardless of key order.
+     *
+     * @param  array<mixed>  $v
+     */
+    private static function canonicalJson(array $v): string
+    {
+        $sort = static function (array $a) use (&$sort): array {
+            foreach ($a as $k => $item) {
+                if (is_array($item)) {
+                    $a[$k] = $sort($item);
+                }
+            }
+            if (! array_is_list($a)) {
+                ksort($a);
+            }
+
+            return $a;
+        };
+
+        return (string) json_encode($sort($v), JSON_INVALID_UTF8_SUBSTITUTE);
+    }
+
+    /**
+     * Canonical UTC instant for a date-shaped string, covering BOTH a bare date
+     * ('date' cast raw value) and a date with a time part ('datetime'). Microseconds
+     * are preserved so a genuine sub-second change is not masked.
+     *
+     * Parsed with an explicit UTC zone rather than strtotime(), so the result does not
+     * depend on the process default timezone -- under a non-UTC default the cast and
+     * raw forms of the same instant would otherwise compare unequal and restore the
+     * whole defect.
+     */
+    private static function canonicalTimestamp(string $v): ?string
+    {
+        if (preg_match('/^\d{4}-\d{2}-\d{2}([ T]\d{2}:\d{2}(:\d{2})?)?/', $v) !== 1) {
+            return null;
+        }
+
+        try {
+            return (new \DateTimeImmutable($v, new \DateTimeZone('UTC')))
+                ->setTimezone(new \DateTimeZone('UTC'))
+                ->format('Y-m-d\TH:i:s.u');
+        } catch (\Exception) {
+            return null; // date-shaped but not a real date, e.g. 2026-13-45
+        }
+    }
+
+    /**
+     * Exact decimal canonicalisation, done on the STRING rather than through a float.
+     * `(string) (0 + $v)` would silently equate '10000000000000000001' with
+     * '...002' and '0.1' with '0.10000000000000001' -- masking a real change, which is
+     * the one thing this helper must never do.
+     *
+     * Exponent forms are deliberately not canonicalised: they are not a cast
+     * round-trip artefact, so they fall through and are reported as changed.
+     */
+    private static function canonicalNumber(string $v): ?string
+    {
+        $v = trim($v);
+
+        if (preg_match('/^[+-]?\d+(\.\d+)?$/', $v) !== 1) {
+            return null;
+        }
+
+        $negative = str_starts_with($v, '-');
+        [$int, $fraction] = array_pad(explode('.', ltrim($v, '+-'), 2), 2, '');
+
+        $int = ltrim($int, '0');
+        $int = $int === '' ? '0' : $int;
+        $fraction = rtrim($fraction, '0');
+
+        $number = $int.($fraction !== '' ? '.'.$fraction : '');
+
+        return ($negative && $number !== '0' ? '-' : '').$number;
     }
 
     /**
@@ -207,7 +306,12 @@ final class RedactionPolicy
         }
 
         if (is_string($value) && mb_strlen($value) <= self::MAX_VALUE_LENGTH) {
-            return $value;
+            // A json-cast column's RAW value is an encoded string, not an array, so a
+            // length check alone would emit the whole payload verbatim. Withhold any
+            // string that is actually a structure.
+            return self::decodeStructured($value) === null
+                ? $value
+                : ['withheld' => 'json'];
         }
 
         return ['withheld' => is_object($value) ? 'object' : gettype($value)];
