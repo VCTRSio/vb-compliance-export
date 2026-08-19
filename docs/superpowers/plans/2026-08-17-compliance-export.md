@@ -1422,6 +1422,7 @@ Create `tests/Feature/AuditEventReaderTest.php`:
 declare(strict_types=1);
 
 use App\Models\AuditEvent;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Str;
 use Carbon\Carbon;
 use Vctrs\Plugins\VbComplianceExport\Compliance\AuditEventReader;
@@ -1435,8 +1436,7 @@ use Vctrs\Plugins\VbComplianceExport\Compliance\ExportFilters;
  */
 function auditRow(array $overrides = []): AuditEvent
 {
-    $e = new AuditEvent;
-    $e->forceFill(array_merge([
+    $attrs = array_merge([
         'id' => (string) Str::uuid(),
         'tenant_type' => 'rooftop',
         'tenant_id' => '11111111-1111-1111-1111-111111111111',
@@ -1450,8 +1450,23 @@ function auditRow(array $overrides = []): AuditEvent
         'after_json' => ['price' => 2],
         'trace_id' => (string) Str::uuid(),
         'created_at' => '2026-06-15 12:00:00',
-    ], $overrides));
+    ], $overrides);
+
+    $e = new AuditEvent;
+    $e->forceFill($attrs);
     $e->save();
+
+    // Restamp created_at through the query builder rather than trusting the model.
+    // Eloquent's date cast round-trips every date attribute through
+    // HasAttributes::fromDateTime(), which formats with the grammar's 'Y-m-d H:i:s' --
+    // so a microsecond-precision fixture written via the model silently lands
+    // TRUNCATED, and the microsecond regression test below would then pass against the
+    // very cursor bug it exists to catch. In production created_at is filled by
+    // Postgres' now() default, which does carry microseconds. A plain string binding
+    // preserves the fraction.
+    DB::table('audit_events')->where('id', $attrs['id'])->update([
+        'created_at' => $attrs['created_at'],
+    ]);
 
     return $e;
 }
