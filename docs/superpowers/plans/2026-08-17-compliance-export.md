@@ -687,7 +687,7 @@ git commit -m "feat(compliance): ControlFamilyMap - action-derived families with
   - `RedactionPolicy::apply(?array $before, ?array $after): array` returning
     `['changed_fields' => array<int,string>, 'values' => array<string, array{before: mixed, after: mixed}>]`
   - `RedactionPolicy::VALUE_ALLOWLIST` — `['is_active', 'status', 'role_key', 'deleted_at']`
-  - `RedactionPolicy::includesValues(): bool`
+  - `RedactionPolicy::includesAllValues(): bool` and `RedactionPolicy::disclosureLevel(): string`
 
 `changed_fields` is always populated. `values` is populated only for allowlisted fields, or for every changed field when `$includeValues` is true.
 
@@ -770,6 +770,17 @@ it('treats a create as every field changed and a delete as every field removed',
 
     expect($p->apply(null, ['a' => 1, 'b' => 2])['changed_fields'])->toEqualCanonicalizing(['a', 'b']);
     expect($p->apply(['a' => 1, 'b' => 2], null)['changed_fields'])->toEqualCanonicalizing(['a', 'b']);
+    // Fail-closed must hold on exactly the two paths where the `?? null` fallback fires.
+    expect($p->apply(null, ['a' => 1, 'b' => 2])['values'])->toBe([]);
+    expect($p->apply(['a' => 1, 'b' => 2], null)['values'])->toBe([]);
+});
+
+it('rejects a case-variant or whitespace-padded allowlist near-miss', function () {
+    $p = new RedactionPolicy(false);
+
+    foreach (['Status', 'STATUS', ' status', 'status ', 'is_Active', 'status.'] as $field) {
+        expect($p->apply([$field => 'a'], [$field => 'b'])['values'])->toBe([]);
+    }
 });
 
 it('reports no changed fields when nothing changed', function () {
@@ -780,8 +791,91 @@ it('reports no changed fields when nothing changed', function () {
 });
 
 it('exposes whether it is a full-value extract so callers can stamp the artifact', function () {
-    expect((new RedactionPolicy(true))->includesValues())->toBeTrue();
-    expect((new RedactionPolicy(false))->includesValues())->toBeFalse();
+    expect((new RedactionPolicy(true))->includesAllValues())->toBeTrue();
+    expect((new RedactionPolicy(false))->includesAllValues())->toBeFalse();
+});
+
+it('reports a disclosure level that does not understate a redacted export', function () {
+    // `values_included: false` alone would tell an auditor no field values were
+    // disclosed, which is untrue -- the allowlist still emits four of them.
+    expect((new RedactionPolicy(false))->disclosureLevel())
+        ->toBe('changed_field_names_plus_reviewed_non_pii_allowlist');
+    expect((new RedactionPolicy(true))->disclosureLevel())->toBe('all_field_values');
+});
+
+it('does not fabricate a change from the observer cast asymmetry', function () {
+    // AuditObserver::updated() passes getOriginal() (cast-transformed) as before and
+    // getAttributes() (raw) as after. A model with 'is_active' => 'boolean' therefore
+    // yields true vs 1 on an update that never touched the column. Under === that
+    // reads as a change -- and is_active is allowlisted, so the fabricated delta would
+    // ship WITH VALUES into the deprovisioning family.
+    $out = (new RedactionPolicy(false))->apply(
+        ['is_active' => true, 'phone' => '555-0100'],
+        ['is_active' => 1, 'phone' => '555-0199'],
+    );
+
+    expect($out['changed_fields'])->toBe(['phone']);
+    expect($out['values'])->toBe([]);
+});
+
+it('does not fabricate a change from datetime formatting', function () {
+    // The same instant renders as "2026-08-19T13:32:31.000000Z" through a datetime
+    // cast and "2026-08-19 13:32:31" raw. deleted_at is allowlisted, so this would
+    // manufacture a record-removal event out of an unrelated edit.
+    $out = (new RedactionPolicy(false))->apply(
+        ['deleted_at' => '2026-08-19T13:32:31.000000Z'],
+        ['deleted_at' => '2026-08-19 13:32:31'],
+    );
+
+    expect($out['changed_fields'])->toBe([]);
+});
+
+it('still detects a real change on an allowlisted field', function () {
+    // The normalisation must not mask genuine deltas -- especially null vs a value,
+    // which are different facts ("unknown" is not "false").
+    expect((new RedactionPolicy(false))->apply(['is_active' => true], ['is_active' => false])['changed_fields'])
+        ->toBe(['is_active']);
+    expect((new RedactionPolicy(false))->apply(['is_active' => null], ['is_active' => false])['changed_fields'])
+        ->toBe(['is_active']);
+    expect((new RedactionPolicy(false))->apply(['deleted_at' => null], ['deleted_at' => '2026-08-19 13:32:31'])['changed_fields'])
+        ->toBe(['deleted_at']);
+});
+
+it('withholds an allowlisted value that is not a short scalar', function () {
+    // The allowlist constrains the field NAME, not what that name holds. A future
+    // plugin table with a JSON or free-text `status` column must not inherit
+    // unreviewed disclosure just by installing.
+    $out = (new RedactionPolicy(false))->apply(
+        ['status' => ['ssn' => 'SSN-999-88-7777']],
+        ['status' => 'terminated'],
+    );
+
+    expect($out['values']['status']['before'])->toBe(['withheld' => 'array']);
+    expect($out['values']['status']['after'])->toBe('terminated');
+
+    $long = str_repeat('x', 300);
+    $out2 = (new RedactionPolicy(false))->apply(['status' => $long], ['status' => 'ok']);
+    expect($out2['values']['status']['before'])->toBe(['withheld' => 'string']);
+});
+
+it('distinguishes an absent key from a stored null', function () {
+    // On an update the action verb tells a consumer nothing about which side a key
+    // was missing from, so "status was NULL, now terminated" would misread an
+    // absent key as a recorded null.
+    $out = (new RedactionPolicy(false))->apply(['id' => 'e1'], ['id' => 'e1', 'status' => 'terminated']);
+
+    expect($out['values']['status']['before_absent'])->toBeTrue();
+    expect($out['values']['status']['after_absent'])->toBeFalse();
+
+    $out2 = (new RedactionPolicy(false))->apply(['status' => null], ['status' => 'terminated']);
+    expect($out2['values']['status']['before_absent'])->toBeFalse();
+});
+
+it('keeps a numeric field name as a string key in values', function () {
+    $out = (new RedactionPolicy(true))->apply(['0' => 'v'], ['0' => 'w']);
+
+    expect(array_keys($out['values']))->toBe(['0']);
+    expect($out['changed_fields'])->toBe(['0']);
 });
 ```
 
@@ -826,15 +920,41 @@ final class RedactionPolicy
 
     public function __construct(private readonly bool $includeValues) {}
 
-    public function includesValues(): bool
+    /**
+     * Is this a FULL-value extract?
+     *
+     * Named precisely because it is stamped on the ledger row and the artifact header.
+     * `false` does NOT mean "no values present" -- the reviewed non-PII allowlist still
+     * emits four fields. An auditor reading a bare `values_included: false` would
+     * conclude no field values were disclosed at all, which is untrue, so callers must
+     * render the disclosure level rather than the raw boolean. See disclosureLevel().
+     */
+    public function includesAllValues(): bool
     {
         return $this->includeValues;
     }
 
     /**
+     * Machine-readable disclosure level for the artifact header and the ledger row.
+     * Exists so the stamp cannot understate what actually left the building.
+     */
+    public function disclosureLevel(): string
+    {
+        return $this->includeValues
+            ? 'all_field_values'
+            : 'changed_field_names_plus_reviewed_non_pii_allowlist';
+    }
+
+    /**
+     * Longest allowlisted value emitted verbatim. Beyond this the value is withheld
+     * even though its field name is allowlisted -- see redactableValue().
+     */
+    private const MAX_VALUE_LENGTH = 256;
+
+    /**
      * @param  array<string, mixed>|null  $before  null on a create
      * @param  array<string, mixed>|null  $after   null on a delete
-     * @return array{changed_fields: array<int, string>, values: array<string, array{before: mixed, after: mixed}>}
+     * @return array{changed_fields: array<int, string>, values: array<string, array{before: mixed, after: mixed, before_absent: bool, after_absent: bool}>}
      */
     public function apply(?array $before, ?array $after): array
     {
@@ -846,7 +966,7 @@ final class RedactionPolicy
             $wasSet = array_key_exists($field, $before);
             $isSet = array_key_exists($field, $after);
 
-            if ($wasSet && $isSet && $before[$field] === $after[$field]) {
+            if ($wasSet && $isSet && self::equivalent($before[$field], $after[$field])) {
                 continue;
             }
 
@@ -859,13 +979,128 @@ final class RedactionPolicy
                 continue;
             }
 
-            $values[$field] = [
-                'before' => $before[$field] ?? null,
-                'after' => $after[$field] ?? null,
+            // String key cast: a numeric field name would otherwise become an int key
+            // and break the declared array<string, ...> shape.
+            $values[(string) $field] = [
+                'before' => $this->redactableValue($before[$field] ?? null),
+                'after' => $this->redactableValue($after[$field] ?? null),
+                'before_absent' => ! array_key_exists($field, $before),
+                'after_absent' => ! array_key_exists($field, $after),
             ];
         }
 
         return ['changed_fields' => $changed, 'values' => $values];
+    }
+
+    /**
+     * Are these two payload values the same fact?
+     *
+     * NOT `===`, and that is load-bearing. AuditObserver::updated() passes
+     * $model->getOriginal() as before and $model->getAttributes() as after, and those
+     * are NOT symmetric: getOriginal() runs every attribute through transformModelValue()
+     * (casts + accessors) while getAttributes() returns the raw attribute array. So a
+     * model with `'is_active' => 'boolean'` yields before `true` and after `1` on an
+     * update that never touched the column, and datetimes render as
+     * "2026-08-19T13:32:31.000000Z" versus "2026-08-19 13:32:31".
+     *
+     * Under `===` those read as changes. Because `is_active`, `status` and `deleted_at`
+     * are allowlisted, the fabricated deltas would ship WITH VALUES straight into the
+     * deprovisioning and record-removal families -- telling a regulator an employee was
+     * deactivated on an update that only corrected a phone number. Fabricating evidence
+     * is worse than withholding it.
+     *
+     * null is deliberately never equivalent to a non-null value: "unknown" and "false"
+     * are different facts, and collapsing them would mask a real change.
+     */
+    private static function equivalent(mixed $a, mixed $b): bool
+    {
+        if ($a === $b) {
+            return true;
+        }
+
+        if ($a === null || $b === null) {
+            return false;
+        }
+
+        if (is_array($a) || is_array($b)) {
+            // Loose compare: key order differs between a cast round-trip and the raw
+            // attribute, but keys and values must still match.
+            return is_array($a) && is_array($b) && $a == $b;
+        }
+
+        if (is_bool($a) || is_bool($b)) {
+            $ba = self::boolish($a);
+
+            return $ba !== null && $ba === self::boolish($b);
+        }
+
+        if (is_numeric($a) && is_numeric($b)) {
+            return (string) (0 + $a) === (string) (0 + $b);
+        }
+
+        if (is_string($a) && is_string($b)) {
+            $ta = self::asTimestamp($a);
+            $tb = self::asTimestamp($b);
+
+            if ($ta !== null && $tb !== null) {
+                return $ta === $tb;
+            }
+        }
+
+        return false;
+    }
+
+    /** Canonical 0/1 for the handful of forms a boolean column round-trips as. */
+    private static function boolish(mixed $v): ?int
+    {
+        return match (true) {
+            $v === true, $v === 1, $v === '1' => 1,
+            $v === false, $v === 0, $v === '0' => 0,
+            default => null,
+        };
+    }
+
+    /**
+     * Parse only strings that actually look like a date, so "1" is never read as a
+     * timestamp. Returns a Unix instant, or null when the string is not date-shaped.
+     */
+    private static function asTimestamp(string $v): ?int
+    {
+        if (preg_match('/^\d{4}-\d{2}-\d{2}[ T]/', $v) !== 1) {
+            return null;
+        }
+
+        $ts = strtotime($v);
+
+        return $ts === false ? null : $ts;
+    }
+
+    /**
+     * Second gate on the allowlist: it constrains the field NAME, not the shape or size
+     * of what that name holds.
+     *
+     * The four names were reviewed against today's tables, but the match is
+     * table-agnostic -- a future plugin table with a free-text `status` column of
+     * operator notes, or a JSON `status`, would inherit unreviewed disclosure the day it
+     * installs. That is the fail-closed design being re-entered through its own
+     * sanctioned door. So an allowlisted value is emitted only when it is a short scalar;
+     * anything else is withheld and reported as its type.
+     */
+    private function redactableValue(mixed $value): mixed
+    {
+        if ($this->includeValues) {
+            return $value; // caller holds the full-extract permission
+        }
+
+        if ($value === null || is_bool($value) || is_int($value) || is_float($value)) {
+            return $value;
+        }
+
+        if (is_string($value) && mb_strlen($value) <= self::MAX_VALUE_LENGTH) {
+            return $value;
+        }
+
+        return ['withheld' => is_object($value) ? 'object' : gettype($value)];
     }
 }
 ```
@@ -2258,7 +2493,8 @@ final class JsonBundleWriter
             'tenantType' => $filters->tenantType,
             'tenantId' => $filters->tenantId,
             'filters' => $filters->toArray(),
-            'valuesIncluded' => $this->redaction->includesValues(),
+            'valuesIncluded' => $this->redaction->includesAllValues(),
+            'valueDisclosure' => $this->redaction->disclosureLevel(),
         ]));
 
         $out(',"coverage":'.$this->json($coverage));
