@@ -38,6 +38,10 @@ final class AuditEventReader
      */
     public function stream(ExportFilters $f, int $batchSize = 500): Generator
     {
+        // limit(0) is honoured by Postgres, so an unguarded 0 yields a silent empty
+        // export rather than an error.
+        $batchSize = max(1, $batchSize);
+
         $lastCreatedAt = null;
         $lastId = null;
 
@@ -64,11 +68,25 @@ final class AuditEventReader
             }
 
             foreach ($batch as $row) {
-                yield $row;
+                if ($this->matchesFamily($f, $row->resource_type, (string) $row->action,
+                    ControlFamilyMap::isSoftRemoval($row->before_json, $row->after_json, $row->procedure))) {
+                    yield $row;
+                }
             }
 
             $last = $batch->last();
-            $lastCreatedAt = $last->created_at;
+            // Bind the cursor as a MICROSECOND string, never as a Carbon.
+            //
+            // Laravel runs every DateTimeInterface binding through
+            // Grammar::getDateFormat() = 'Y-m-d H:i:s', which truncates the fraction.
+            // audit_events.created_at is `timestamp` filled by now(), so it carries
+            // microseconds -- and a truncated cursor excludes every not-yet-emitted row
+            // in that same second: they are all GREATER than the truncated value, so
+            // `created_at <` skips them, and `created_at =` never matches because their
+            // fractions are non-zero. The rows are dropped silently and the stream
+            // terminates looking healthy, while aggregate() (which has no cursor) still
+            // counts them -- COVERAGE then contradicts the event listing.
+            $lastCreatedAt = $last->created_at->format('Y-m-d H:i:s.u');
             $lastId = $last->id;
 
             if ($batch->count() < $batchSize) {
@@ -120,6 +138,15 @@ final class AuditEventReader
                 'is_soft_removal' => (bool) $r->is_soft_removal,
                 'total' => (int) $r->total,
             ])
+            // The family filter is applied HERE as well as in stream(), through the
+            // same ControlFamilyMap call. Applying it in a consumer instead would let
+            // the counts (unfiltered) drift from the event listing (filtered) -- the
+            // artifact would then contradict itself, which is the whole failure mode
+            // this plugin exists to avoid.
+            ->filter(fn (array $r): bool => $this->matchesFamily(
+                $f, $r['resource_type'], $r['action'], $r['is_soft_removal'],
+            ))
+            ->values()
             ->all();
     }
 
@@ -131,7 +158,10 @@ final class AuditEventReader
      */
     public function facets(ExportFilters $f): array
     {
-        $rows = $this->aggregate($f);
+        // Offer options from the tenant + range only. Narrowing the facets by the very
+        // filters they populate is a one-way ratchet: pick action=delete, round-trip,
+        // and 'delete' becomes the only action the UI will ever offer again.
+        $rows = $this->aggregate($f->withoutListFilters());
 
         $pluck = static fn (string $key): array => array_values(array_unique(array_filter(
             array_map(static fn (array $r) => $r[$key], $rows),
@@ -146,6 +176,27 @@ final class AuditEventReader
     }
 
     /**
+     * Is this row inside the requested control families? An empty families list means
+     * "no family filter", not "no families".
+     */
+    private function matchesFamily(
+        ExportFilters $f,
+        ?string $resourceType,
+        string $action,
+        bool $isSoftRemoval,
+    ): bool {
+        if ($f->families === []) {
+            return true;
+        }
+
+        return in_array(
+            ControlFamilyMap::familyFor($resourceType, $action, $isSoftRemoval),
+            $f->families,
+            true,
+        );
+    }
+
+    /**
      * The single scoping choke-point. Every read above goes through it, so the tenant
      * predicate and the range cannot drift apart between methods.
      */
@@ -154,8 +205,10 @@ final class AuditEventReader
         $query = AuditEvent::query()
             ->where('tenant_type', $f->tenantType)
             ->where('tenant_id', $f->tenantId)
-            ->where('created_at', '>=', $f->from)
-            ->where('created_at', '<=', $f->to);
+            // Same microsecond-truncation trap as the cursor: a controller passing
+            // ->endOfDay() (23:59:59.999999) would otherwise lose that final second.
+            ->where('created_at', '>=', $f->from->format('Y-m-d H:i:s.u'))
+            ->where('created_at', '<=', $f->to->format('Y-m-d H:i:s.u'));
 
         if ($f->actorIds !== []) {
             $query->whereIn('actor_id', $f->actorIds);

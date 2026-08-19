@@ -3,8 +3,11 @@
 declare(strict_types=1);
 
 use App\Models\AuditEvent;
+use Carbon\Carbon;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Str;
 use Vctrs\Plugins\VbComplianceExport\Compliance\AuditEventReader;
+use Vctrs\Plugins\VbComplianceExport\Compliance\ControlFamilyMap;
 use Vctrs\Plugins\VbComplianceExport\Compliance\ExportFilters;
 
 require_once __DIR__.'/../bootstrap.php';
@@ -16,8 +19,7 @@ require_once __DIR__.'/../bootstrap.php';
  */
 function auditRow(array $overrides = []): AuditEvent
 {
-    $e = new AuditEvent;
-    $e->forceFill(array_merge([
+    $attrs = array_merge([
         'id' => (string) Str::uuid(),
         'tenant_type' => 'rooftop',
         'tenant_id' => '11111111-1111-1111-1111-111111111111',
@@ -31,8 +33,24 @@ function auditRow(array $overrides = []): AuditEvent
         'after_json' => ['price' => 2],
         'trace_id' => (string) Str::uuid(),
         'created_at' => '2026-06-15 12:00:00',
-    ], $overrides));
+    ], $overrides);
+
+    $e = new AuditEvent;
+    $e->forceFill($attrs);
     $e->save();
+
+    // Restamp created_at through the query builder rather than trusting the model.
+    // Eloquent's date cast round-trips every date attribute through
+    // HasAttributes::fromDateTime(), which formats with the grammar's
+    // 'Y-m-d H:i:s' -- so a microsecond-precision fixture written via the model
+    // silently lands truncated, and the microsecond regression test below would
+    // then be indistinguishable from the plain created_at-tie test and would pass
+    // against the very cursor bug it exists to catch. In production created_at is
+    // filled by Postgres' now() default, which DOES carry microseconds. A plain
+    // string binding preserves the fraction.
+    DB::table('audit_events')->where('id', $attrs['id'])->update([
+        'created_at' => $attrs['created_at'],
+    ]);
 
     return $e;
 }
@@ -47,6 +65,7 @@ function filters(array $overrides = []): ExportFilters
         $overrides['actorIds'] ?? [],
         $overrides['actions'] ?? [],
         $overrides['resourceTypes'] ?? [],
+        $overrides['families'] ?? [],
     );
 }
 
@@ -156,6 +175,68 @@ it('flags soft removals in the aggregate so coverage counts match the streamed e
 
     expect(collect($agg)->where('is_soft_removal', true)->sum('total'))->toBe(2);
     expect(collect($agg)->where('is_soft_removal', false)->sum('total'))->toBe(2);
+});
+
+it('does not drop rows when timestamps carry microseconds', function () {
+    // audit_events.created_at is filled by now() at microsecond precision, but Laravel
+    // binds a Carbon through Grammar::getDateFormat() = 'Y-m-d H:i:s'. A truncated
+    // cursor excludes every not-yet-emitted row in the same second, silently, while
+    // aggregate() still counts them -- COVERAGE then contradicts the event listing.
+    foreach (['a', 'b', 'c', 'd', 'e'] as $i => $suffix) {
+        auditRow(['resource_id' => $suffix, 'created_at' => '2026-06-15 12:00:00.'.str_pad((string) ($i + 1), 6, '0')]);
+    }
+
+    $rows = iterator_to_array((new AuditEventReader)->stream(filters(), 2));
+
+    expect($rows)->toHaveCount(5);
+    expect(collect($rows)->pluck('resource_id')->unique())->toHaveCount(5);
+    expect(collect((new AuditEventReader)->aggregate(filters()))->sum('total'))->toBe(5);
+});
+
+it('rejects an inverted range rather than exporting nothing', function () {
+    // An inverted range returns zero rows, and the pipeline would then sign and ledger
+    // an empty artifact reading as "no activity in this period".
+    expect(fn () => filters(['from' => '2026-12-31 00:00:00', 'to' => '2026-01-01 00:00:00']))
+        ->toThrow(InvalidArgumentException::class);
+});
+
+it('rejects a non-string filter element', function () {
+    // These reach whereIn(), and Grammar::parameter() inlines an Expression rather
+    // than binding it -- a non-string element is an injection path.
+    expect(fn () => new ExportFilters(
+        'rooftop', '11111111-1111-1111-1111-111111111111',
+        Carbon::parse('2026-01-01'), Carbon::parse('2026-12-31'),
+        [new Illuminate\Database\Query\Expression('1=1')],
+    ))->toThrow(InvalidArgumentException::class);
+
+    expect(fn () => new ExportFilters(
+        'rooftop', '11111111-1111-1111-1111-111111111111',
+        Carbon::parse('2026-01-01'), Carbon::parse('2026-12-31'),
+        [], [], [], ['not_a_real_family'],
+    ))->toThrow(InvalidArgumentException::class);
+});
+
+it('filters both the stream and the aggregate by control family', function () {
+    // Applied in the reader so the counts and the events share one definition. Split
+    // across reader and consumer, they drift and the artifact contradicts itself.
+    auditRow();                                            // update -> change_management
+    auditRow(['action' => 'delete', 'resource_id' => 'x']); // delete -> secure_disposal
+
+    $only = filters(['families' => [ControlFamilyMap::SECURE_DISPOSAL]]);
+
+    expect(iterator_to_array((new AuditEventReader)->stream($only)))->toHaveCount(1);
+    expect(collect((new AuditEventReader)->aggregate($only))->sum('total'))->toBe(1);
+});
+
+it('offers facets from the whole range, not narrowed by the filters they populate', function () {
+    // Otherwise picking action=delete and round-tripping makes 'delete' the only
+    // action the UI will ever offer again.
+    auditRow();
+    auditRow(['action' => 'delete', 'resource_id' => 'x']);
+
+    $facets = (new AuditEventReader)->facets(filters(['actions' => ['delete']]));
+
+    expect($facets['actions'])->toEqualCanonicalizing(['update', 'delete']);
 });
 
 it('offers distinct facet values for the filter UI', function () {
