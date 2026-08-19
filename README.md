@@ -98,14 +98,14 @@ Two mapping rules exist because the naive version of each is wrong:
   or tag nothing at all (vb-oem-cert's `CertificationController`, whose procedure falls back
   to `update`). State-only misses a tagged removal that carries no payload.
 
-  **Open defect — `AuditEventReader::SOFT_REMOVAL_SQL` does not yet mirror step 1's refusal.**
-  The SQL predicate that feeds `aggregate()` (and therefore the COVERAGE counts) is still
-  `procedure LIKE '%.admin.softDelete' OR (before deleted_at IS NULL AND after deleted_at IS
-  NOT NULL)`, which returns true on the tag alone. A stale-tagged event whose `after` carries
-  `deleted_at => null` is therefore **counted** under Record removal by coverage while the
-  event listing files it under Change management — the two halves of one document disagreeing,
-  which is the failure mode the mirrored predicate exists to prevent. Tracked in
-  `docs/HANDOFF.md` §7; do not "fix" the PHP side back to tag-first to close it.
+  `AuditEventReader::SOFT_REMOVAL_SQL` mirrors that refusal, because the SQL predicate feeds
+  `aggregate()` and therefore the COVERAGE counts. If only the PHP side overruled the tag, a
+  stale-tagged event would be **counted** under Record removal by coverage while the event
+  listing filed it under Change management — the two halves of one legal document disagreeing.
+  The SQL uses `jsonb_exists()` rather than the `?` operator, which collides with PDO
+  placeholders, to tell an absent `deleted_at` key (cannot contradict the tag) from one
+  explicitly set to null (does). **Keep the two predicates in lockstep; do not "fix" either
+  back to tag-first.**
 
   Disposal and record-removal are reported as **separate families, both citing (c)(6)**.
   Counting a soft delete as disposal overclaims (the data is fully present and restorable);

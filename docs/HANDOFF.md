@@ -28,7 +28,7 @@ documentation pass, and the numbers are identical across both runs.
 
 | Gate | Command | Result |
 |---|---|---|
-| Pest, whole suite | `bash scripts/test-in-app.sh` | **155 passed, 555 assertions**, 23.16s, exit 0 |
+| Pest, whole suite | `bash scripts/test-in-app.sh` | **156 passed, 559 assertions**, 23.8s, exit 0 |
 | Plugin lint | `php tools/plugin-lint.php` | **clean — no violations**, exit 0 |
 | Vitest | `npm run test` | **24 passed** (1 file), 1.52s |
 | Build | `npm run build` | **clean** — 55 modules, `dist/entry.js` 92.24 kB (gzip 27.68 kB) |
@@ -324,21 +324,17 @@ table.
   state can overrule: a tagged event whose `after` carries `deleted_at => null` is refused,
   while a tagged event with no `deleted_at` key still stands (a payload cannot contradict what
   it does not carry). **Do not revert to tag-first ordering.** See the successor item below.
-- **NEW, open — `AuditEventReader::SOFT_REMOVAL_SQL` was not updated with M13's fix.** The SQL
-  predicate feeding `aggregate()` is still `procedure LIKE '%.admin.softDelete' OR (before
-  deleted_at IS NULL AND after deleted_at IS NOT NULL)`, so it returns true on the tag alone.
-  For a stale-tagged event whose `after` carries `deleted_at => null`, **COVERAGE counts it
-  under Record removal while the event listing files it under Change management** — the two
-  halves of one legal document disagreeing, which is exactly what mirroring the predicate into
-  SQL exists to prevent. Same for a `family=record_removal` filter: counted, not listed. Not
-  fixed here because this pass was documentation-only. The shape of the fix is a guard on the
-  tag branch that refuses a present-but-null key —
-  `NOT (after_json->'deleted_at' IS NOT NULL AND after_json->>'deleted_at' IS NULL)`, which
-  separates "key present, JSON null" from "key absent" without needing the `?` existence
-  operator (a literal `?` in raw SQL collides with PDO placeholders) — plus a test case.
-  `tests/Feature/AuditEventReaderTest.php`'s "flags soft removals in the aggregate so coverage
-  counts match the streamed events" is where the agreement suite lives, and it has no case for
-  a tagged row with a contradicting payload.
+- **CLOSED — `AuditEventReader::SOFT_REMOVAL_SQL` now mirrors M13's fix.** Found during the
+  documentation pass: the SQL predicate feeding `aggregate()` still returned true on the tag
+  alone, so a stale-tagged event whose `after` carried `deleted_at => null` was **counted**
+  under Record removal by COVERAGE while the event listing filed it under Change management —
+  the two halves of one legal document disagreeing, and a `family=record_removal` filter
+  counting a row it never listed. Fixed in `4b9b99c` with the same overrule, using
+  `jsonb_exists()` rather than the `?` operator (which collides with PDO placeholders) to
+  distinguish an absent `deleted_at` key from one explicitly set to null. Covered by a test
+  asserting both predicates agree on the contradicting and non-contradicting shapes; the
+  previous agreement test had no case for a tag contradicted by its payload. **The two
+  predicates must stay in lockstep.**
 - **M14 — `overrideTables()`'s declaration-order contract is untested**
   (`toEqualCanonicalizing` is order-insensitive), and `rowFamilies()` is only asserted
   negatively, so a tenth family could join it with no `familyFor()` path and stay green.
