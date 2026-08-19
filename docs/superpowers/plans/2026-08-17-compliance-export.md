@@ -261,13 +261,24 @@ Records the real test-harness helper signatures for later tasks."
 **Interfaces:**
 - Consumes: nothing.
 - Produces:
-  - `ControlFamilyMap::familyFor(?string $resourceType, string $action): string`
+  - `ControlFamilyMap::familyFor(?string $resourceType, string $action, bool $isSoftRemoval = false): string`
+  - `ControlFamilyMap::isSoftRemoval(?array $before, ?array $after, ?string $procedure): bool`
   - `ControlFamilyMap::families(): array` — ordered family keys, including `access_controls` and `activity_monitoring`
   - `ControlFamilyMap::rowFamilies(): array` — only the families `familyFor()` can return
   - `ControlFamilyMap::label(string $family): string`
   - `ControlFamilyMap::citation(string $family): string`
-  - `ControlFamilyMap::overrideTables(string $family): array`
-  - Constants `CHANGE_MANAGEMENT`, `DISPOSAL_RETENTION`, `SENSITIVE_DATA_ACCESS`, `PERSONNEL_TRAINING`, `SERVICE_PROVIDER_OVERSIGHT`, `ACCESS_CONTROLS`, `ACTIVITY_MONITORING`, `UNCLASSIFIED`
+  - `ControlFamilyMap::overrideTables(string $family): array` — **declaration order, not sorted**
+  - Constants `CHANGE_MANAGEMENT`, `SECURE_DISPOSAL`, `RECORD_REMOVAL`, `SENSITIVE_DATA_ACCESS`, `PERSONNEL_TRAINING`, `SERVICE_PROVIDER_OVERSIGHT`, `ACCESS_CONTROLS`, `ACTIVITY_MONITORING`, `UNCLASSIFIED`
+
+**Callers (Tasks 7 and 8) must compute `isSoftRemoval` before calling `familyFor`:**
+```php
+$isSoftRemoval = ControlFamilyMap::isSoftRemoval(
+    $row['before_json'] ?? null,
+    $row['after_json'] ?? null,
+    $row['procedure'] ?? null,
+);
+$family = ControlFamilyMap::familyFor($row['resource_type'] ?? null, (string) $row['action'], $isSoftRemoval);
+```
 
 - [ ] **Step 1: Write the failing test**
 
@@ -279,13 +290,54 @@ declare(strict_types=1);
 
 use Vctrs\Plugins\VbComplianceExport\Compliance\ControlFamilyMap as M;
 
+require_once __DIR__.'/../bootstrap.php';
+
 it('routes record mutations to change management', function () {
     expect(M::familyFor('inventory_vehicles', 'create'))->toBe(M::CHANGE_MANAGEMENT);
     expect(M::familyFor('context_records', 'update'))->toBe(M::CHANGE_MANAGEMENT);
 });
 
-it('routes deletes to disposal and retention', function () {
-    expect(M::familyFor('inventory_vehicles', 'delete'))->toBe(M::DISPOSAL_RETENTION);
+it('routes hard deletes to secure disposal', function () {
+    expect(M::familyFor('inventory_vehicles', 'delete'))->toBe(M::SECURE_DISPOSAL);
+});
+
+it('routes a soft removal to record removal, not change management', function () {
+    // AdminManageable::softDeleteWithReason() is an update() that sets deleted_at, so
+    // the platform's PRIMARY removal mechanism audits as action='update'. Filing those
+    // as change management understates record removal to a regulator.
+    expect(M::familyFor('vault_documents', 'update', true))->toBe(M::RECORD_REMOVAL);
+    expect(M::familyFor('inventory_vehicles', 'update', false))->toBe(M::CHANGE_MANAGEMENT);
+});
+
+it('detects a soft removal from a deleted_at transition even when untagged', function () {
+    // VaultApiController:542 and vb-oem-cert CertificationController:298 call
+    // softDeleteWithReason() WITHOUT tagging a procedure, so a procedure-only rule
+    // would silently miss vault removals and certification revocations.
+    expect(M::isSoftRemoval(['deleted_at' => null], ['deleted_at' => '2026-08-19 10:00:00'], null))
+        ->toBeTrue();
+    expect(M::isSoftRemoval(['deleted_at' => null], ['deleted_at' => null], 'vault.admin.softDelete'))
+        ->toBeTrue();
+});
+
+it('does not treat a restore as a removal', function () {
+    // restoreSoftDeleted() clears deleted_at. Direction matters.
+    expect(M::isSoftRemoval(['deleted_at' => '2026-08-19 10:00:00'], ['deleted_at' => null], null))
+        ->toBeFalse();
+});
+
+it('does not treat an ordinary edit as a removal', function () {
+    expect(M::isSoftRemoval(['price' => 1], ['price' => 2], 'update'))->toBeFalse();
+    expect(M::isSoftRemoval(null, ['price' => 1], null))->toBeFalse();
+});
+
+it('files training completions under personnel and training, never unclassified', function () {
+    // TrainingRecordController:63-72 writes action='training.record'. It is the ONLY
+    // audit row a training record produces: StaffHubTrainingRecord is not in
+    // AuditableRegistry and not allowlisted, so no observer row exists either.
+    expect(M::familyFor('staff_hub_training_records', 'training.record'))
+        ->toBe(M::PERSONNEL_TRAINING);
+    expect(M::familyFor('staff_hub_training_records', 'training.record'))
+        ->not->toBe(M::UNCLASSIFIED);
 });
 
 it('routes reads to sensitive-data access, not change management', function () {
@@ -306,8 +358,46 @@ it('maps the verified personnel and vendor override tables', function () {
     }
 });
 
-it('still routes a delete on an override table to disposal', function () {
-    expect(M::familyFor('vendor_credentials', 'delete'))->toBe(M::DISPOSAL_RETENTION);
+it('still routes a delete on an override table to secure disposal', function () {
+    expect(M::familyFor('vendor_credentials', 'delete'))->toBe(M::SECURE_DISPOSAL);
+});
+
+it('still routes a soft removal on an override table to record removal', function () {
+    expect(M::familyFor('vendor_credentials', 'update', true))->toBe(M::RECORD_REMOVAL);
+});
+
+it('pins the exact citation for every family', function () {
+    // These strings are legal citations in a regulator-facing document. Asserting only
+    // that they are non-empty would let a mis-citation ship green.
+    expect(M::citation(M::CHANGE_MANAGEMENT))->toBe('§314.4(c)(7)');
+    expect(M::citation(M::SECURE_DISPOSAL))->toBe('§314.4(c)(6)');
+    expect(M::citation(M::RECORD_REMOVAL))->toBe('§314.4(c)(6)');
+    expect(M::citation(M::ACTIVITY_MONITORING))->toBe('§314.4(c)(8)');
+    expect(M::citation(M::SENSITIVE_DATA_ACCESS))->toBe('§314.4(c)(8)');
+    expect(M::citation(M::ACCESS_CONTROLS))->toBe('§314.4(c)(1)');
+    expect(M::citation(M::PERSONNEL_TRAINING))->toBe('§314.4(e)');
+    expect(M::citation(M::SERVICE_PROVIDER_OVERSIGHT))->toBe('§314.4(f)');
+    expect(M::citation(M::UNCLASSIFIED))->toBe('unmapped');
+});
+
+it('does not label the personnel family as security-awareness training', function () {
+    // The training_type enum is onboarding/oem_cert/compliance/product/safety/custom --
+    // mostly not infosec training, so claiming security awareness would overclaim.
+    expect(M::label(M::PERSONNEL_TRAINING))->toBe('Personnel and training');
+});
+
+it('exposes the override tables Task 5 needs for coverage state', function () {
+    expect(M::overrideTables(M::PERSONNEL_TRAINING))->toEqualCanonicalizing([
+        'staff_hub_training_records', 'training_modules',
+        'oem_cert_staff_certifications', 'oem_cert_requirements',
+    ]);
+    expect(M::overrideTables(M::SERVICE_PROVIDER_OVERSIGHT))->toEqualCanonicalizing([
+        'vendor_profiles', 'vendor_documents', 'vendor_credentials', 'vendor_onboarding',
+    ]);
+    // Action-derived families have no override tables; Task 5 relies on this to decide
+    // that their source is always installed.
+    expect(M::overrideTables(M::CHANGE_MANAGEMENT))->toBe([]);
+    expect(M::overrideTables(M::SECURE_DISPOSAL))->toBe([]);
 });
 
 it('sends an unrecognised action verb to unclassified, never dropping it', function () {
@@ -367,7 +457,8 @@ namespace Vctrs\Plugins\VbComplianceExport\Compliance;
 final class ControlFamilyMap
 {
     public const CHANGE_MANAGEMENT = 'change_management';
-    public const DISPOSAL_RETENTION = 'disposal_retention';
+    public const SECURE_DISPOSAL = 'secure_disposal';
+    public const RECORD_REMOVAL = 'record_removal';
     public const SENSITIVE_DATA_ACCESS = 'sensitive_data_access';
     public const PERSONNEL_TRAINING = 'personnel_training';
     public const SERVICE_PROVIDER_OVERSIGHT = 'service_provider_oversight';
@@ -399,8 +490,12 @@ final class ControlFamilyMap
             'label' => 'Change management',
             'citation' => '§314.4(c)(7)',
         ],
-        self::DISPOSAL_RETENTION => [
-            'label' => 'Disposal and retention',
+        self::SECURE_DISPOSAL => [
+            'label' => 'Secure disposal',
+            'citation' => '§314.4(c)(6)',
+        ],
+        self::RECORD_REMOVAL => [
+            'label' => 'Record removal (retained)',
             'citation' => '§314.4(c)(6)',
         ],
         self::ACTIVITY_MONITORING => [
@@ -416,7 +511,11 @@ final class ControlFamilyMap
             'citation' => '§314.4(c)(1)',
         ],
         self::PERSONNEL_TRAINING => [
-            'label' => 'Personnel and security awareness training',
+            // Deliberately NOT "security awareness training": StaffHubTrainingRecord's
+            // training_type enum is onboarding/oem_cert/compliance/product/safety/custom,
+            // mostly not infosec training, and this map has no field-level granularity
+            // to filter. Claiming security awareness would overclaim to a regulator.
+            'label' => 'Personnel and training',
             'citation' => '§314.4(e)',
         ],
         self::SERVICE_PROVIDER_OVERSIGHT => [
@@ -430,24 +529,45 @@ final class ControlFamilyMap
     ];
 
     /**
+     * The complete set of action values the platform actually emits, established by
+     * enumerating every audit writer in core and all external plugins at f7ad1f7.
+     * Anything outside this set is a genuinely unrecognised verb.
+     *
+     * @var array<int, string>
+     */
+    private const KNOWN_ACTIONS = ['create', 'update', 'delete', 'read', 'training.record'];
+
+    /**
      * Resolve the control family for one audit event.
      *
-     * A delete always resolves to disposal, even on an override table: the disposal
-     * question a regulator asks is "what was destroyed and by whom", regardless of
-     * which domain owned the record.
+     * A removal always beats the table override, on the same logic for both kinds: the
+     * question a regulator asks is "what was removed and by whom", regardless of which
+     * domain owned the record.
+     *
+     * $isSoftRemoval must be computed by the caller via isSoftRemoval() -- it needs the
+     * before/after payloads, which this function deliberately does not take.
      */
-    public static function familyFor(?string $resourceType, string $action): string
-    {
+    public static function familyFor(
+        ?string $resourceType,
+        string $action,
+        bool $isSoftRemoval = false,
+    ): string {
         if ($action === 'delete') {
-            return self::DISPOSAL_RETENTION;
+            return self::SECURE_DISPOSAL;
         }
 
         if ($action === 'read') {
             return self::SENSITIVE_DATA_ACCESS;
         }
 
-        if ($action !== 'create' && $action !== 'update') {
+        if (! in_array($action, self::KNOWN_ACTIONS, true)) {
             return self::UNCLASSIFIED;
+        }
+
+        // Checked before the override so a withdrawn vendor credential reads as a
+        // removal rather than as routine service-provider oversight.
+        if ($isSoftRemoval) {
+            return self::RECORD_REMOVAL;
         }
 
         if ($resourceType !== null && isset(self::TABLE_OVERRIDES[$resourceType])) {
@@ -455,6 +575,42 @@ final class ControlFamilyMap
         }
 
         return self::CHANGE_MANAGEMENT;
+    }
+
+    /**
+     * Did this event withdraw a record from service without destroying it?
+     *
+     * AdminManageable::softDeleteWithReason() is `update(['deleted_at' => now(), ...])`,
+     * so the platform's PRIMARY removal mechanism audits as action='update' and is
+     * otherwise indistinguishable from an ordinary edit.
+     *
+     * Detection is by STATE TRANSITION first, procedure tag second. The admin
+     * controllers do tag `<prefix>.admin.softDelete`, but VaultApiController:542 and
+     * vb-oem-cert CertificationController:298 call softDeleteWithReason() untagged --
+     * a procedure-only rule would silently miss vault document removals and OEM
+     * certification revocations, which is exactly the kind of quiet undercount this
+     * plugin exists to avoid.
+     *
+     * Direction matters: restoreSoftDeleted() clears deleted_at, and a restore is not
+     * a removal.
+     *
+     * @param  array<string, mixed>|null  $before
+     * @param  array<string, mixed>|null  $after
+     */
+    public static function isSoftRemoval(?array $before, ?array $after, ?string $procedure): bool
+    {
+        if ($procedure !== null && str_ends_with($procedure, '.admin.softDelete')) {
+            return true;
+        }
+
+        if ($after === null) {
+            return false; // a hard delete, handled as secure disposal
+        }
+
+        $wasRemoved = ($before['deleted_at'] ?? null) !== null;
+        $isRemoved = ($after['deleted_at'] ?? null) !== null;
+
+        return ! $wasRemoved && $isRemoved;
     }
 
     /**
@@ -880,6 +1036,35 @@ it('excludes null-tenant rows from the aggregate too', function () {
     expect(collect((new AuditEventReader)->aggregate(filters()))->sum('total'))->toBe(1);
 });
 
+it('flags soft removals in the aggregate so coverage counts match the streamed events', function () {
+    // The SQL predicate must agree with ControlFamilyMap::isSoftRemoval(). If it does
+    // not, the COVERAGE section contradicts the event listing in the same document.
+    auditRow(); // ordinary edit
+    auditRow([ // untagged soft delete, detected by the deleted_at transition
+        'resource_id' => 'doc-1',
+        'procedure' => 'update',
+        'before_json' => ['deleted_at' => null],
+        'after_json' => ['deleted_at' => '2026-08-19 10:00:00'],
+    ]);
+    auditRow([ // tagged soft delete, no payload at all
+        'resource_id' => 'doc-2',
+        'procedure' => 'vault.admin.softDelete',
+        'before_json' => null,
+        'after_json' => null,
+    ]);
+    auditRow([ // a restore is NOT a removal
+        'resource_id' => 'doc-3',
+        'procedure' => 'update',
+        'before_json' => ['deleted_at' => '2026-08-19 10:00:00'],
+        'after_json' => ['deleted_at' => null],
+    ]);
+
+    $agg = (new AuditEventReader)->aggregate(filters());
+
+    expect(collect($agg)->where('is_soft_removal', true)->sum('total'))->toBe(2);
+    expect(collect($agg)->where('is_soft_removal', false)->sum('total'))->toBe(2);
+});
+
 it('offers distinct facet values for the filter UI', function () {
     auditRow();
     auditRow(['action' => 'delete', 'resource_type' => 'vendor_profiles']);
@@ -1037,25 +1222,46 @@ final class AuditEventReader
     }
 
     /**
+     * SQL mirror of ControlFamilyMap::isSoftRemoval(). Kept as a constant next to the
+     * aggregate so the two definitions of "soft removal" cannot silently diverge.
+     *
+     * This MUST agree with the PHP predicate. If COVERAGE counts a soft removal as
+     * change management while the streamed events file it as a record removal, the
+     * artifact contradicts itself -- and it is a legal document.
+     */
+    private const SOFT_REMOVAL_SQL = <<<'SQL'
+        (
+          procedure LIKE '%.admin.softDelete'
+          OR (
+            before_json->>'deleted_at' IS NULL
+            AND after_json->>'deleted_at' IS NOT NULL
+          )
+        )
+    SQL;
+
+    /**
      * One aggregate query that serves both the COVERAGE section's per-family counts
      * and the per-actor activity summary. Cardinality is actors x resource types x
-     * actions, which stays small; folding it two different ways in PHP is cheaper
-     * than two scans and keeps COVERAGE at the top of the artifact.
+     * actions x the removal flag, which stays small; folding it two different ways in
+     * PHP is cheaper than two scans and keeps COVERAGE at the top of the artifact.
      *
-     * @return array<int, array{actor_id: string|null, resource_type: string|null, action: string, total: int}>
+     * @return array<int, array{actor_id: string|null, resource_type: string|null, action: string, is_soft_removal: bool, total: int}>
      */
     public function aggregate(ExportFilters $f): array
     {
         return $this->scoped($f)
             ->getQuery()
             ->select('actor_id', 'resource_type', 'action')
+            ->selectRaw(self::SOFT_REMOVAL_SQL.' AS is_soft_removal')
             ->selectRaw('COUNT(*) AS total')
             ->groupBy('actor_id', 'resource_type', 'action')
+            ->groupByRaw(self::SOFT_REMOVAL_SQL)
             ->get()
             ->map(static fn ($r): array => [
                 'actor_id' => $r->actor_id,
                 'resource_type' => $r->resource_type,
                 'action' => (string) $r->action,
+                'is_soft_removal' => (bool) $r->is_soft_removal,
                 'total' => (int) $r->total,
             ])
             ->all();
@@ -1220,12 +1426,22 @@ it('declares every not-evidenceable control family', function () {
     }
 });
 
-it('declares the three platform gaps', function () {
+it('declares the four platform gaps', function () {
     $gaps = implode(' ', (new C)->report([])['platformGaps']);
 
     expect($gaps)->toContain('authentication');
     expect($gaps)->toContain('IP');
     expect($gaps)->toContain('customer');
+    expect($gaps)->toContain('retention');
+});
+
+it('distinguishes secure disposal from record removal in its caveats', function () {
+    $report = (new C)->report([]);
+
+    expect(familyState($report, M::SECURE_DISPOSAL)['caveat'])->toContain('Destructions only');
+    expect(familyState($report, M::RECORD_REMOVAL)['caveat'])->toContain('restorable');
+    expect(familyState($report, M::PERSONNEL_TRAINING)['caveat'])
+        ->toContain('not specifically');
 });
 
 it('covers every declared family exactly once', function () {
@@ -1284,6 +1500,21 @@ final class CoverageReporter
         .'assignments, not an event history. Role changes over the reporting period are not '
         .'reconstructable, and no authentication activity is recorded.';
 
+    private const RECORD_REMOVAL_CAVEAT = 'Records withdrawn from service but NOT destroyed: '
+        .'the data remains present and restorable. This is the platform\'s primary removal '
+        .'mechanism and it is recorded as an ordinary update, so it is reported separately '
+        .'from secure disposal rather than counted as disposal under 314.4(c)(6).';
+
+    private const SECURE_DISPOSAL_CAVEAT = 'Destructions only -- rows actually removed. '
+        .'Records withdrawn via soft delete are reported under Record removal (retained). '
+        .'Scheduled retention purges that run through the query builder emit no audit event '
+        .'and therefore do not appear here at all.';
+
+    private const PERSONNEL_CAVEAT = 'Training records cover onboarding, OEM certification, '
+        .'compliance, product and safety training. They are not specifically '
+        .'information-security awareness training, and the platform records no field '
+        .'distinguishing which is which.';
+
     /** @var array<int, array{citation: string, subject: string, reason: string}> */
     private const NOT_EVIDENCEABLE = [
         ['citation' => '§314.4(a)', 'subject' => 'Qualified individual',
@@ -1316,6 +1547,9 @@ final class CoverageReporter
             .'user_agent columns, but nothing writes them, so they are always empty.',
         'Customer records are not audited. Access to and modification of the customers '
             .'table produces no audit events.',
+        'Scheduled retention enforcement is invisible. Retention purges delete through the '
+            .'query builder, which fires no model events and therefore writes no audit row, '
+            .'so no evidence of retention enforcement appears in this export.',
     ];
 
     /**
@@ -1327,7 +1561,11 @@ final class CoverageReporter
     {
         $counts = [];
         foreach ($aggregate as $row) {
-            $family = ControlFamilyMap::familyFor($row['resource_type'], $row['action']);
+            $family = ControlFamilyMap::familyFor(
+                $row['resource_type'],
+                $row['action'],
+                $row['is_soft_removal'],
+            );
             $counts[$family] = ($counts[$family] ?? 0) + $row['total'];
         }
 
@@ -1407,6 +1645,9 @@ final class CoverageReporter
             ControlFamilyMap::ACTIVITY_MONITORING => self::ACTIVITY_CAVEAT,
             ControlFamilyMap::SENSITIVE_DATA_ACCESS => self::SENSITIVE_ACCESS_CAVEAT,
             ControlFamilyMap::ACCESS_CONTROLS => self::ACCESS_CONTROLS_CAVEAT,
+            ControlFamilyMap::RECORD_REMOVAL => self::RECORD_REMOVAL_CAVEAT,
+            ControlFamilyMap::SECURE_DISPOSAL => self::SECURE_DISPOSAL_CAVEAT,
+            ControlFamilyMap::PERSONNEL_TRAINING => self::PERSONNEL_CAVEAT,
             default => null,
         };
     }
@@ -1820,7 +2061,7 @@ it('groups events under their control family', function () {
     [, $d] = bundle(false, [eventRow(), eventRow(['id' => 'evt-2', 'action' => 'delete'])]);
 
     $cm = collect($d['families'])->firstWhere('key', M::CHANGE_MANAGEMENT);
-    $dr = collect($d['families'])->firstWhere('key', M::DISPOSAL_RETENTION);
+    $dr = collect($d['families'])->firstWhere('key', M::SECURE_DISPOSAL);
 
     expect($cm['events'])->toHaveCount(1);
     expect($dr['events'])->toHaveCount(1);
@@ -2000,7 +2241,15 @@ final class JsonBundleWriter
         // family's events are flushed as soon as that family is written.
         $byFamily = [];
         foreach ($rows as $row) {
-            $family = ControlFamilyMap::familyFor($row['resource_type'] ?? null, (string) $row['action']);
+            $family = ControlFamilyMap::familyFor(
+                $row['resource_type'] ?? null,
+                (string) $row['action'],
+                ControlFamilyMap::isSoftRemoval(
+                    $row['before_json'] ?? null,
+                    $row['after_json'] ?? null,
+                    $row['procedure'] ?? null,
+                ),
+            );
             $byFamily[$family][] = $this->normalise($row);
             $this->recorder->countRow();
         }
@@ -2393,7 +2642,7 @@ it('emits one row per event tagged with its control family', function () {
 
     expect($lines)->toHaveCount(3);
     expect($lines[1])->toContain('change_management');
-    expect($lines[2])->toContain('disposal_retention');
+    expect($lines[2])->toContain('secure_disposal');
 });
 
 it('lists changed field names and withholds values by default', function () {
@@ -2505,6 +2754,11 @@ final class CsvWriter
             $family = ControlFamilyMap::familyFor(
                 $row['resource_type'] ?? null,
                 (string) $row['action'],
+                ControlFamilyMap::isSoftRemoval(
+                    $row['before_json'] ?? null,
+                    $row['after_json'] ?? null,
+                    $row['procedure'] ?? null,
+                ),
             );
 
             $out($this->line([
@@ -3320,6 +3574,6 @@ Use `superpowers:requesting-code-review` for a review of the entire `feat/compli
 
 **Test-harness helpers — resolved in pre-flight.** Tasks 9–11 depend on the host `TestCase`'s tenant-auth helper, the `pgsql_app` RLS connection, and the generated Vitest host-injection harness. None can be verified from outside the throwaway worktree, and inventing signatures would be worse than discovering them. Rather than leave three tasks working from prose, **Task 1 Step 8** now resolves all three once and records them in `docs/test-harness-notes.md`, which the Task 9–11 briefs reference. Where a helper turns out not to exist, that step records the concrete setup lines instead.
 
-**Type consistency.** `familyFor(?string, string)` is used identically in Tasks 5, 7, 8. `RedactionPolicy::apply()` returns `changed_fields`/`values` in Tasks 3, 7, 8. `ExportFilters` construction order is identical in Tasks 4, 6, 7, 9. `ExportRunRecorder` uses `begin`/`hash`/`countRow`/`finish`/`fail` consistently in Tasks 6, 7, 8. `CoverageReporter::report()`'s `families`/`notEvidenceable`/`platformGaps` keys match their consumers in Tasks 7, 9, 11. `ComplianceExportService::facets()` is added in Task 9 Step 5 because Task 7 does not define it — flagged rather than left as a dangling call.
+**Type consistency.** `familyFor(?string, string, bool)` is used identically in Tasks 5, 7, 8, and every caller derives the third argument from `ControlFamilyMap::isSoftRemoval()` (Tasks 7, 8) or from the aggregate's `is_soft_removal` column (Task 5). `RedactionPolicy::apply()` returns `changed_fields`/`values` in Tasks 3, 7, 8. `ExportFilters` construction order is identical in Tasks 4, 6, 7, 9. `ExportRunRecorder` uses `begin`/`hash`/`countRow`/`finish`/`fail` consistently in Tasks 6, 7, 8. `CoverageReporter::report()`'s `families`/`notEvidenceable`/`platformGaps` keys match their consumers in Tasks 7, 9, 11. `ComplianceExportService::facets()` is added in Task 9 Step 5 because Task 7 does not define it — flagged rather than left as a dangling call.
 
 **Sole-import contract — resolved in pre-flight.** An earlier draft had `ComplianceExportService` import `App\Models\AuditEvent` for a typehint, which would have made Task 4 Step 6's grep return two files and read as a contract violation. `rowToArray()` now takes `object`, so `AuditEventReader` is the single grep-provable importer and the retrofit claim is literally true.

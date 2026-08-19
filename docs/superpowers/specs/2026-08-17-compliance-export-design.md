@@ -103,11 +103,12 @@ it changes what the artifact claims to a regulator.
 | Family | §314.4 | Evidence | Source |
 |---|---|---|---|
 | Change management | (c)(7) | `action IN ('create','update')` on business records, with changed-field names, actor, `trace_id` | `audit_events` |
-| Disposal & retention | (c)(6) | `action='delete'` rows grouped by resource type, with actor and time | `audit_events` |
+| Secure disposal | (c)(6) | `action='delete'` — the row is actually gone | `audit_events` |
+| Record removal (retained) | (c)(6) | Soft deletes: withdrawn from service, data still present and restorable | `audit_events` — see the soft-delete rule below |
 | Authorised user activity monitoring | (c)(8) | Per-actor mutation summary (counts by action × resource) | `audit_events` |
 | Sensitive-data access monitoring | (c)(8) | Who viewed which employee's PII, and when | `audit_events` where `action='read'` AND `procedure='staff-hub.viewEmployeePII'` — the platform's only read log; `source_not_installed` without staff-hub |
 | Access controls | (c)(1) | Current role roster: `role_key`, `status`, `invited_by`, granted-at | `memberships` (state snapshot, not events) |
-| Personnel / security awareness training | (e) | Training completion and certification lifecycle | `staff_hub_training_records`, `training_modules`, `oem_cert_staff_certifications`, `oem_cert_requirements` |
+| Personnel and training | (e) | Training completion and certification lifecycle | `staff_hub_training_records` (via `action='training.record'`), `training_modules`, `oem_cert_staff_certifications`, `oem_cert_requirements` |
 | Service provider oversight | (f) | Vendor onboarding, document and credential lifecycle | `vendor_profiles`, `vendor_documents`, `vendor_credentials`, `vendor_onboarding` |
 | **Unclassified activity** | — | Any audited `resource_type` absent from the map | `audit_events` |
 
@@ -123,10 +124,46 @@ would become misleading:
 
 ### Mapping mechanism
 
-- `ControlFamilyMap` resolves a family from `(resource_type, action, procedure)` using an
-  **action-derived default plus explicit table overrides**, rather than an exhaustive
-  table→family list. Table overrides are checked first; otherwise `create`/`update` →
-  change management, `delete` → disposal & retention, `read` → sensitive-data access.
+- `ControlFamilyMap` resolves a family using an **action-derived default plus explicit table
+  overrides**, rather than an exhaustive table→family list. Resolution order:
+  `delete` → secure disposal; `read` → sensitive-data access; a soft removal → record removal;
+  an unrecognised action verb → unclassified; then the table override; then change management.
+
+**Two corrections made after Task 2's review, both found by enumerating the platform's real
+audit writers rather than reasoning from the schema.** The complete set of `action` values the
+platform emits is `create`, `update`, `delete`, `read`, `training.record` — nothing else.
+
+1. **`training.record` is an action, not just a procedure.**
+   `plugins/staff-hub/src/Http/Controllers/TrainingRecordController.php:63-72` is the only
+   writer a training record ever produces, and it sets `action` AND `procedure` to
+   `training.record`. `StaffHubTrainingRecord` is not in `AuditableRegistry` and not
+   allowlisted, so no observer row exists either. An earlier draft treated any non-CRUD verb
+   as unclassified *before* consulting the table override, which sent every training
+   completion to "Unclassified activity" and made the `staff_hub_training_records` override
+   dead code. `training.record` is now a recognised verb that falls through to the override.
+
+2. **Soft delete is the platform's primary removal mechanism and audits as `update`.**
+   `App\Plugins\Concerns\AdminManageable::softDeleteWithReason()` is
+   `$this->update(['deleted_at' => now(), ...])`, which fires Eloquent `updated` and so writes
+   `action='update'`. It has 12 call sites — the generic admin delete for every
+   `AdminManageable` resource, plus vault, OEM certification revocation, loaner-fleet and
+   warranty-recall. `AuditObserver::deleted()` fires only on genuine hard deletes.
+   An earlier draft therefore reported a handful of destructions as the entire disposal
+   picture while hundreds of withdrawals sat in change management.
+
+   **Detection is by state transition, not by procedure tag.** The admin controllers do tag
+   `<prefix>.admin.softDelete`, but `VaultApiController.php:542` and
+   `vb-oem-cert/.../CertificationController.php:298` call `softDeleteWithReason()` **untagged**,
+   so a procedure-only rule would silently miss vault document removals and certification
+   revocations. `ControlFamilyMap::isSoftRemoval()` therefore returns true when the procedure
+   ends in `.admin.softDelete` **or** `deleted_at` transitions from null to set. Direction
+   matters: the reverse transition is `restoreSoftDeleted()`, which is not a removal.
+
+   The two are reported as **separate families**, both citing §314.4(c)(6). A soft delete is
+   not disposal — the data is fully present and restorable, so counting it as disposal would
+   overclaim to a regulator. But reporting three destructions when two hundred records were
+   withdrawn understates just as badly. Reporting them distinctly is the only framing that
+   overstates neither.
 
   This is deliberate. An exhaustive list of all ~29 audited tables would silently misfile every
   future plugin's records the day it is installed, and getting one table name wrong misfiles
@@ -158,6 +195,17 @@ would become misleading:
   "not instrumented" are never the same sentence.
 
 ### Declared not evidenceable
+
+Two further caveats travel with their families, for the same reason:
+
+- **§314.4(e)** is labelled "Personnel and training", not "Personnel and security awareness
+  training". `StaffHubTrainingRecord`'s `training_type` enum is `onboarding, oem_cert,
+  compliance, product, safety, custom` — mostly *not* information-security training, and the
+  map has no field-level granularity to filter. Presenting an OEM product certification as
+  security-awareness evidence would be a soft overclaim, so the family says what it holds.
+- **Retention purges are invisible.** `plugins/feed/src/Jobs/FeedRetentionJob.php:27` deletes
+  through the query builder, which fires no model events and therefore writes no audit row.
+  Scheduled retention enforcement produces no evidence in this export at all.
 
 Emitted verbatim in the COVERAGE section of every artifact: §314.4(a) qualified individual,
 (b) risk assessment, (c)(2) data inventory, (c)(3) encryption, (c)(4) secure development,
