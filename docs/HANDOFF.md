@@ -325,7 +325,7 @@ table.
   as a §314.4(c)(6) record removal. `isSoftRemoval()` now reads the tag as a hint the payload
   state can overrule: a tagged event whose `after` carries `deleted_at => null` is refused,
   while a tagged event with no `deleted_at` key still stands (a payload cannot contradict what
-  it does not carry). **Do not revert to tag-first ordering.** See the successor item below.
+  it does not carry). **Do not revert to UNCONDITIONAL tag-first ordering** — the tag winning outright, with no state overrule. The shipped predicate does read the tag first; what it must never do again is trust it over a payload that contradicts it. See the successor item below.
 - **CLOSED — `AuditEventReader::SOFT_REMOVAL_SQL` now mirrors M13's fix.** Found during the
   documentation pass: the SQL predicate feeding `aggregate()` still returned true on the tag
   alone, so a stale-tagged event whose `after` carried `deleted_at => null` was **counted**
@@ -402,8 +402,10 @@ table.
 - **M17** — `ExportFilters` now validates the families list against `rowFamilies()` rather than
   `families()`, so `access_controls` / `activity_monitoring` can no longer be requested as row
   filters and yield a signed zero-row artifact. **Closed.**
-- **M13** — state now overrules the procedure tag in `isSoftRemoval()`. **Closed**, but see the
-  open successor above: the SQL mirror still has the old semantics.
+- **M13** — state now overrules the procedure tag in `isSoftRemoval()`, and
+  `AuditEventReader::SOFT_REMOVAL_SQL` mirrors that refusal (`4b9b99c`). **Closed on both
+  sides.** The two predicates must stay in lockstep: if only one overruled the tag, COVERAGE
+  and the event listing would disagree inside one document.
 - **No UTF-8 BOM on the CSV** — closed in `cfdbf1f`. The file now leads with `EF BB BF`, hashed
   with every other byte, because every row's `citation` cell carries a literal `§` and Excel on
   Windows would otherwise render mojibake on every line.
@@ -414,6 +416,12 @@ table.
 - **The CSV escape rationale was wrong in the docs** — the trailing-backslash story was the
   mild case, not the corruption. Corrected in `CsvWriter`'s docblock, the README and §6 above.
   The argument itself was always right.
+
+
+### Open, carried forward (NOT resolved)
+
+These are latent or accepted rather than fixed. They are listed separately from the resolved
+set above precisely so the next engineer does not read them as closed.
 
 - **`ExportRunRecorder::finish()` updates the ledger, then announces the feed event.** They share
   one transaction, but a listener that throws would leave a certified run with no feed entry —
@@ -447,8 +455,9 @@ chat.** Listed in order.
    blockers were fixed in `cfdbf1f` (M13 plus six false coverage statements, and three cheap
    wins: microsecond `occurredAt`, the CSV BOM, `/runs` `total` + `hasMore`); its documentation
    blockers — five false claims in `README.md` and this file — were fixed in the commit that
-   carries this sentence. **One finding is still open and is recorded in §7**: the SQL mirror of
-   `isSoftRemoval()` did not get M13's fix. Owner sign-off on the branch is what remains.
+   carries this sentence. The SQL-mirror finding raised during that pass was fixed in `4b9b99c`
+   and is recorded as closed in §7. **No blocking finding is open.** Owner sign-off on the
+   branch is what remains.
    *Requires owner approval.*
 2. **Bump `manifest.json` `version`** from `0.1.0` (and `marketplace/manifest.json` to match),
    and move the `[Unreleased]` block in `CHANGELOG.md` under the new version heading.

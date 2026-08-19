@@ -105,7 +105,9 @@ Two mapping rules exist because the naive version of each is wrong:
   The SQL uses `jsonb_exists()` rather than the `?` operator, which collides with PDO
   placeholders, to tell an absent `deleted_at` key (cannot contradict the tag) from one
   explicitly set to null (does). **Keep the two predicates in lockstep; do not "fix" either
-  back to tag-first.**
+  back to UNCONDITIONAL tag-first.** ("Tag-first" here means the tag winning outright, with no
+  state overrule. The shipped predicate does read the tag first; what it must never do again is
+  trust it over a payload that contradicts it.)
 
   Disposal and record-removal are reported as **separate families, both citing (c)(6)**.
   Counting a soft delete as disposal overclaims (the data is fully present and restorable);
@@ -145,8 +147,9 @@ does not:
 3. **Customer records are not audited.** Access to and modification of `customers` produces no
    audit rows at all.
 4. **Scheduled background maintenance is invisible.** Automated retention purges, timeline
-   auto-archiving and context-hub scheduled jobs all mutate audited tables through the query
-   builder, which fires no model events, so none of that activity produces an audit row.
+   auto-archiving and context-hub scheduled jobs are examples, not an exhaustive list: they
+   mutate audited tables through the query builder, which fires no model events, so none of
+   that activity produces an audit row.
 5. **Impersonation is not recorded.** `is_impersonated` / `impersonated_by` exist in the DDL
    and have zero writers, so the export cannot show whether an action was taken by an
    administrator acting as another user.
@@ -154,15 +157,21 @@ does not:
 Further caveats travel with their own families rather than with the gap list, and each is
 emitted verbatim beside the family it qualifies:
 
-- §314.4(e) is labelled "Personnel and training", **not** "security awareness training" (the
-  `training_type` enum is mostly onboarding / OEM cert / product / safety, and the map has no
-  field-level granularity to filter).
-- **staff-hub** training records are audited **on creation only** — a later edit, including a
-  change of completion date, writes no audit row, so for those the family evidences that
-  records were entered and not that they have remained unaltered. The other sources in the
-  family — training modules and OEM certifications — **do** audit their updates. Do not
-  restate this as "training records are audited on creation only"; it was true of one source
-  and false of the others.
+- §314.4(e) is labelled "Personnel and training", **not** "security awareness training". The
+  `training_type` values are mostly onboarding / OEM cert / product / safety, and the map has
+  no field-level granularity to filter. Note those values are a controller *validation rule*,
+  not a column constraint — `StaffDirectory` writes `platform_training`.
+- **staff-hub training records have TWO audit gaps, and the family evidences neither entry nor
+  integrity.** Records entered through the staff-hub screen are audited on creation only, so a
+  later edit — including a change of completion date — writes no audit row. And a completion
+  recorded automatically by the training module writes **no audit event at all**: the path runs
+  `TrainingController` → `StaffDirectory::recordTrainingCompletion`, which upserts with no
+  audit reference, and `StaffHubTrainingRecord` is in neither `AuditableRegistry` nor the
+  allowlist. Both plugins are in-tree and enabled by default, so that unevidenced path is the
+  majority one — and because it upserts, a second completion silently rewrites the first. The
+  other sources in the family — training modules and OEM certifications — **do** audit their
+  updates. Do not restate this as "training records are audited on creation only": that is
+  true of one entry path for one source, and false of the rest.
 - The (c)(8) read caveat says no other read is recorded **in the audit log**. The platform does
   keep some read records outside it — an inventory bulk-export log, for one — which this
   export does not draw on. The claim is scoped to the audit log, not to the platform.

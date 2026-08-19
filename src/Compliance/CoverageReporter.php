@@ -146,8 +146,9 @@ final class CoverageReporter
             .'but this application never writes them.',
         'Customer records are not audited. Access to and modification of the customers '
             .'table produces no audit events.',
-        'Scheduled background maintenance is invisible. These include automated retention purges, timeline '
-            .'auto-archiving and context-hub scheduled jobs mutate audited tables through the '
+        'Scheduled background maintenance is invisible. Automated retention purges, timeline '
+            .'auto-archiving and context-hub scheduled jobs are examples, not an exhaustive '
+            .'list: they mutate audited tables through the '
             .'query builder, which fires no model events and therefore writes no audit row, '
             .'so none of that activity appears in this export.',
         'Impersonation is not recorded by this application. The audit table has '

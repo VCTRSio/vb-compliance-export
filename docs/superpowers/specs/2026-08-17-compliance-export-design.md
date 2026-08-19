@@ -160,7 +160,14 @@ platform emits is `create`, `update`, `delete`, `read`, `training.record` — no
    An earlier draft therefore reported a handful of destructions as the entire disposal
    picture while hundreds of withdrawals sat in change management.
 
-   **Detection is by state transition, not by procedure tag.** The admin controllers do tag
+   **Detection reads the procedure tag first, but the payload state overrules it.**
+   *(Corrected after the closing review — the original wording here said detection was by state
+   transition alone, which the shipped predicate does not do.)* A tagged event whose `after`
+   explicitly carries `deleted_at => null` is refused, because a stale process-static tag
+   consumed by the next audited write would otherwise file a `create` as a §314.4(c)(6) record
+   removal. A payload with no `deleted_at` key cannot contradict the tag, so that still stands.
+   `AuditEventReader::SOFT_REMOVAL_SQL` mirrors this exactly and the two must stay in lockstep.
+   The admin controllers do tag
    `<prefix>.admin.softDelete`, but the two exceptions fail in *different* ways: `VaultApiController.php:542` tags
    `vault.delete` — a real procedure that simply does not match the admin pattern — while
    `vb-oem-cert/.../CertificationController.php:298` tags nothing at all, so its procedure
