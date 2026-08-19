@@ -872,6 +872,45 @@ it('withholds a json payload arriving as a raw string on an allowlisted field', 
     expect($out['values']['status']['after'])->toBe(['withheld' => 'json']);
 });
 
+it('withholds a malformed or truncated structured payload', function () {
+    // A varchar overflow truncates a JSON write; under a parse-success gate the
+    // remaining fragment -- still carrying the PII -- would leak verbatim.
+    $p = new RedactionPolicy(false);
+
+    foreach ([
+        '{"ssn":"111-11-1111"',
+        '["111-11-1111"',
+        "{'ssn':'111-11-1111'}",
+        '{"ssn":"111-11-1111",}',
+        '{"ssn":"111-11-1111"} trailing',
+    ] as $payload) {
+        $out = $p->apply(['status' => 'ok'], ['status' => $payload]);
+        expect($out['values']['status']['after'])->toBe(['withheld' => 'structured']);
+    }
+});
+
+it('does not mask a real change between two uninspectable values', function () {
+    // Any two objects previously canonicalised to the same gettype() token.
+    $a = new stdClass;
+    $a->x = 1;
+    $b = new stdClass;
+    $b->x = 2;
+
+    expect((new RedactionPolicy(false))->apply(['o' => $a], ['o' => $b])['changed_fields'])
+        ->toBe(['o']);
+});
+
+it('does not mask a formatting change that no cast produces', function () {
+    // Leading zeros, surrounding whitespace and a leading + are never introduced by a
+    // cast round-trip, so normalising them away would suppress a real edit.
+    $p = new RedactionPolicy(false);
+
+    foreach ([['0007', '7'], ['00', '0'], [' 1', '1'], ['+5', '5'], ['-0', '0']] as [$before, $after]) {
+        expect($p->apply(['code' => $before], ['code' => $after])['changed_fields'])
+            ->toBe(['code']);
+    }
+});
+
 it('does not mask a real change in a high-precision number', function () {
     // Canonicalising through (string)(0 + $v) would silently equate these, which is
     // evidence suppression rather than a formatting collapse.
@@ -1123,7 +1162,18 @@ final class RedactionPolicy
             return false;
         }
 
-        return self::canonical($a) === self::canonical($b);
+        $ca = self::canonical($a);
+        $cb = self::canonical($b);
+
+        // An uninspectable value is never equivalent. For a class whose stated job is
+        // never to mask a real change, "I cannot compare these" must resolve to
+        // "changed" -- the old default made ANY two objects, resources or closures
+        // compare equal.
+        if ($ca === null || $cb === null) {
+            return false;
+        }
+
+        return $ca === $cb;
     }
 
     /**
@@ -1131,7 +1181,7 @@ final class RedactionPolicy
      * prefixes keep the spaces disjoint, so a string "1" and a number 1 collapse
      * together (a boolean cast round-trip) while the string "true" stays distinct.
      */
-    private static function canonical(mixed $v): string
+    private static function canonical(mixed $v): ?string
     {
         // Booleans canonicalise INTO the numeric space so a 'boolean' cast (true)
         // matches its raw column value (1 or "1").
@@ -1144,13 +1194,17 @@ final class RedactionPolicy
         }
 
         if (is_array($v)) {
-            return 'j:'.self::canonicalJson($v);
+            $json = self::canonicalJson($v);
+
+            return $json === null ? null : 'j:'.$json;
         }
 
         if (is_string($v)) {
             $decoded = self::decodeStructured($v);
             if ($decoded !== null) {
-                return 'j:'.self::canonicalJson($decoded);
+                $json = self::canonicalJson($decoded);
+
+                return $json === null ? null : 'j:'.$json;
             }
 
             $timestamp = self::canonicalTimestamp($v);
@@ -1166,7 +1220,7 @@ final class RedactionPolicy
             return 's:'.$v;
         }
 
-        return 'o:'.gettype($v);
+        return null; // object, resource, closure -- not comparable, so never equal
     }
 
     /**
@@ -1179,8 +1233,7 @@ final class RedactionPolicy
      */
     private static function decodeStructured(string $v): ?array
     {
-        $trimmed = ltrim($v);
-        if ($trimmed === '' || ($trimmed[0] !== '{' && $trimmed[0] !== '[')) {
+        if (! self::looksStructured($v)) {
             return null;
         }
 
@@ -1190,12 +1243,27 @@ final class RedactionPolicy
     }
 
     /**
+     * Does this string LOOK like an encoded structure, whether or not it parses?
+     *
+     * Deliberately shape-based. redactableValue() must withhold a payload that failed
+     * to parse just as firmly as one that parsed -- a truncated or malformed blob is
+     * still a blob, and is exactly what a parse-success gate lets through. Withholding
+     * a legitimate literal "[archived]" is the fail-closed direction.
+     */
+    private static function looksStructured(string $v): bool
+    {
+        $trimmed = ltrim($v);
+
+        return $trimmed !== '' && ($trimmed[0] === '{' || $trimmed[0] === '[');
+    }
+
+    /**
      * Stable JSON for a structure, recursively key-sorted so that a decoded cast and a
      * raw encoded string compare equal regardless of key order.
      *
      * @param  array<mixed>  $v
      */
-    private static function canonicalJson(array $v): string
+    private static function canonicalJson(array $v): ?string
     {
         $sort = static function (array $a) use (&$sort): array {
             foreach ($a as $k => $item) {
@@ -1210,7 +1278,12 @@ final class RedactionPolicy
             return $a;
         };
 
-        return (string) json_encode($sort($v), JSON_INVALID_UTF8_SUBSTITUTE);
+        $json = json_encode($sort($v), JSON_INVALID_UTF8_SUBSTITUTE);
+
+        // An encode failure (nesting past the depth limit) previously became '',
+        // collapsing every unencodable structure together. Null propagates to
+        // "not equivalent" instead.
+        return $json === false ? null : $json;
     }
 
     /**
@@ -1249,22 +1322,23 @@ final class RedactionPolicy
      */
     private static function canonicalNumber(string $v): ?string
     {
-        $v = trim($v);
-
-        if (preg_match('/^[+-]?\d+(\.\d+)?$/', $v) !== 1) {
+        // No trim, no leading-zero strip, no '+' handling: a cast round-trip never
+        // introduces any of those, so normalising them would mask a REAL edit --
+        // '0007' to '7' on a zero-padded code, or a whitespace-trim data cleanup. The
+        // only difference a decimal round-trip actually produces is trailing zeros in
+        // the fraction ('50000' vs '50000.0'), so that is the only thing normalised.
+        if (preg_match('/^-?\d+(\.\d+)?$/', $v) !== 1) {
             return null;
         }
 
-        $negative = str_starts_with($v, '-');
-        [$int, $fraction] = array_pad(explode('.', ltrim($v, '+-'), 2), 2, '');
+        if (! str_contains($v, '.')) {
+            return $v;
+        }
 
-        $int = ltrim($int, '0');
-        $int = $int === '' ? '0' : $int;
+        [$int, $fraction] = explode('.', $v, 2);
         $fraction = rtrim($fraction, '0');
 
-        $number = $int.($fraction !== '' ? '.'.$fraction : '');
-
-        return ($negative && $number !== '0' ? '-' : '').$number;
+        return $fraction === '' ? $int : $int.'.'.$fraction;
     }
 
     /**
@@ -1292,9 +1366,13 @@ final class RedactionPolicy
             // A json-cast column's RAW value is an encoded string, not an array, so a
             // length check alone would emit the whole payload verbatim. Withhold any
             // string that is actually a structure.
-            return self::decodeStructured($value) === null
-                ? $value
-                : ['withheld' => 'json'];
+            // Gate on the SHAPE, not on json_decode() succeeding. A truncated write
+            // ('{"ssn":"111-11-1111"' from a varchar overflow), single-quoted or
+            // trailing-comma JSON, or a php-serialize() payload all fail to parse --
+            // and under a parse-success gate every one of them leaks whole.
+            return self::looksStructured($value)
+                ? ['withheld' => 'structured']
+                : $value;
         }
 
         return ['withheld' => is_object($value) ? 'object' : gettype($value)];
