@@ -126,12 +126,35 @@ function selfNamespaceRoot(string $root): ?string
 }
 
 /**
+ * Owner-sanctioned core-model imports, keyed by the file allowed to make them.
+ *
+ * Core exposes no AuditDirectory read seam, so the owner accepted this plugin
+ * importing App\Models\AuditEvent directly (precedent: vb-hrizn imports
+ * App\Models\PluginNamespace) — on the condition that the import stays concentrated
+ * in ONE file, so a later retrofit onto a real seam is a one-file change.
+ * App\Models\Membership is sanctioned on the same basis for the access-control roster.
+ *
+ * Listing them HERE rather than relaxing the rule is deliberate: the allowlist is
+ * per-file, so the linter now ENFORCES the sole-importer contract instead of leaving
+ * it to a convention and a manual grep. Adding either import to any other file fails
+ * the build.
+ *
+ * @var array<string, array<int, string>>
+ */
+const SANCTIONED_CORE_MODEL_IMPORTS = [
+    'src/Compliance/AuditEventReader.php' => ['App\\Models\\AuditEvent'],
+    'src/Compliance/MembershipRosterReader.php' => ['App\\Models\\Membership'],
+];
+
+/**
  * Whether importing $fqcn from this plugin's src/ violates the boundary.
  */
-function isForbiddenImport(string $fqcn, string $selfRoot): bool
+function isForbiddenImport(string $fqcn, string $selfRoot, string $relative = ''): bool
 {
     if (str_starts_with($fqcn, 'App\\Models\\')) {
-        return true; // core Eloquent model — bypasses the core seams
+        $sanctioned = SANCTIONED_CORE_MODEL_IMPORTS[$relative] ?? [];
+
+        return ! in_array($fqcn, $sanctioned, true);
     }
 
     if (! str_starts_with($fqcn, 'Vctrs\\Plugins\\')) {
@@ -215,7 +238,7 @@ if ($selfRoot !== null) {
             }
 
             foreach ($imported as $fqcn) {
-                if (isForbiddenImport($fqcn, $selfRoot)) {
+                if (isForbiddenImport($fqcn, $selfRoot, $relative)) {
                     violation(RULE_IMPORTS, $relative.':'.$lineNo.': '.trim($line).' (forbidden import: '.$fqcn.')');
                 }
             }

@@ -19,7 +19,8 @@
 - Permission keys are slug-prefixed: `vb-compliance-export.<resource>.<action>.<scope>`.
 - Signing key id `angusfox-ed25519-2026`, pubkey `Jf8T1JxrKQMZDJhVa5IsbY8GHFPUEHkEdUxaOE6ildw=`.
 - UI is a **client-fetch ESM dist bundle, never Inertia**. `react`, `react-dom`, `react-dom/client` are the only Vite externals and come from `host` at mount.
-- Full gate, green, run as the **whole suite and never per-file**: `bash scripts/test-in-app.sh` (Pest, including `SignedInstallBootTest` and `SigningByteCompatTest`) + `npm run test` (Vitest) + `npm run build`.
+- Full gate, green, run as the **whole suite and never per-file**: `bash scripts/test-in-app.sh` (Pest, including `SignedInstallBootTest` and `SigningByteCompatTest`) + `npm run test` (Vitest) + `npm run build` + **`php tools/plugin-lint.php`**. The linter is a CI step, so a task that skips it can leave the build red for tasks without noticing — that is exactly what happened between Tasks 4 and 8.
+- `tools/plugin-lint.php` carries a per-file `SANCTIONED_CORE_MODEL_IMPORTS` allowlist. It is the mechanical enforcement of the sole-importer contract: `App\Models\AuditEvent` is permitted **only** in `src/Compliance/AuditEventReader.php` and `App\Models\Membership` **only** in `src/Compliance/MembershipRosterReader.php`. Adding either anywhere else fails the build. Do not widen it.
 - **Do NOT** add a `beforeEach` migration hook for plugin tables — creating them inside the owner-connection test transaction deadlocks any job on the `app_user` RLS connection. Pre-migrate COMMITTED in `scripts/test-in-app.sh`.
 - **Do NOT** copy test mocks from `vb-loaner-fleet`, `vb-looker-studio`, `vb-google-business-profile`, `vb-hrizn` or `vb-vendor-manager` — their stale 3-arg `StaffDirectory::lookup` mocks fatal against current core.
 - `audit_events.created_at` is DB-defaulted and `AuditEvent` sets `$timestamps = false`. Fixtures must set `created_at` explicitly.
@@ -4169,7 +4170,13 @@ final class CsvWriter
     private function line(array $fields): string
     {
         $fh = fopen('php://memory', 'r+');
-        fputcsv($fh, $fields);
+        // The empty $escape is REQUIRED, not stylistic. PHP's default proprietary
+        // backslash escape means a value ending in a backslash emits `x,"ends\\",z`,
+        // where the backslash escapes the closing quote and the record parses as TWO
+        // columns instead of three -- silently corrupting the grid while the file still
+        // opens. It also raises a PHP 8.4 deprecation on every line, which with
+        // display_errors would be echoed into the streamed artifact AND its digest.
+        fputcsv($fh, $fields, ',', '"', '');
         rewind($fh);
         $line = (string) stream_get_contents($fh);
         fclose($fh);
