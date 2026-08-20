@@ -53,6 +53,17 @@ final class CoverageReporter
      * @var array<string, array<int, string>>
      */
     private const SOURCE_PROBE_TABLES = [
+        // Deliberately probes staff_hub_employees ALONE, and deliberately NOT `customers`.
+        //
+        // From host v1.0.0-rc.6 core's CustomerDirectory is a second instrumented reader for
+        // this family, which looks like an undercount here. Two reasons it is not:
+        //   1. `staff_hub_employees` ships in the frozen baseline dump and staff-hub is a
+        //      monorepo, enabled-by-default plugin -- so every host has this table and the
+        //      probe already answers source_present. The gap is unreachable in practice.
+        //   2. Probing `customers` would be WRONG anyway: that table has shipped since rc2
+        //      but is only instrumented from rc6, so its presence would over-claim coverage
+        //      on every earlier host -- and over-claiming is the worse error in a compliance
+        //      document, exactly as reachableUnderFilters() argues for a false "excluded".
         ControlFamilyMap::SENSITIVE_DATA_ACCESS => ['staff_hub_employees'],
         ControlFamilyMap::PERSONNEL_TRAINING => [
             'staff_hub_employees',   // proxy for staff-hub, which writes training rows
@@ -74,16 +85,19 @@ final class CoverageReporter
     private const ACTIVITY_CAVEAT = 'Activity monitoring covers record mutations across most '
         .'audited resources, plus employee-PII view events where the staff-hub plugin is '
         .'installed. It does not cover authentication (no login trail exists), network or '
-        .'session origin (no IP or user-agent is recorded), or access to customer records '
-        .'(the customers table is not audited). Some high-volume writers deliberately '
+        .'session origin (no IP or user-agent is recorded), or changes to customer records '
+        .'(the customers table itself is not audited, though customer-PII *reads* through '
+        .'the core customer directory are recorded on host v1.0.0-rc.6 and later, and appear '
+        .'under Sensitive Data Access). Some high-volume writers deliberately '
         .'suppress their own audit rows -- the activity feed and the gamification ledger -- '
         .'so their primary writes are absent from this count.';
 
-    private const SENSITIVE_ACCESS_CAVEAT = 'The platform records exactly one kind of read: '
-        .'employee-PII views in the staff-hub plugin. No other read is recorded in the '
-        .'audit log, so none other appears here. The platform does keep some read records '
-        .'outside the audit log -- an inventory bulk-export log, for one -- which this '
-        .'export does not draw on.';
+    private const SENSITIVE_ACCESS_CAVEAT = 'The platform records two kinds of read: '
+        .'employee-PII views in the staff-hub plugin, and customer-PII views through the '
+        .'core customer directory (host v1.0.0-rc.6 and later). Reads other than these two '
+        .'are not recorded in the audit log, so none other appears here. The platform does '
+        .'keep some read records outside the audit log -- an inventory bulk-export log, for '
+        .'one -- which this export does not draw on.';
 
     private const ACCESS_CONTROLS_CAVEAT = 'A point-in-time roster of current role '
         .'assignments, not an event history. Role changes over the reporting period are not '

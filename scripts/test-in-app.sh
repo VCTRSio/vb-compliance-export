@@ -23,7 +23,7 @@
 #
 # ── CORE PIN, AND WHAT IT DOES NOT COVER ───────────────────────────────────────
 #
-# The worktree is pinned to $CORE_REF (default f7ad1f7) — a binding constraint for
+# The worktree is pinned to $CORE_REF (default 57d0d71 (v1.0.0-rc.6)) — a binding constraint for
 # all 12 tasks of this build, so gate results stay comparable across tasks. The pin
 # is ENFORCED on every run, not just at worktree-creation time: an existing
 # worktree that has drifted is re-checked-out to the pin, and the run aborts loudly
@@ -55,7 +55,7 @@ MAIN="${MAIN:-$(cd "$PLUGIN/../../vctrbase-php" && pwd)}"
 WT="${WT:-$PLUGIN/../../vctrbase-php-vb-compliance-export-test}"
 KEYDIR="${KEYDIR:-$(cd "$PLUGIN/../../.plugin-signing-keys" && pwd)}"
 DB="${DB:-vctrs_test_vb_compliance_export}"
-CORE_REF="${CORE_REF:-f7ad1f7}"
+CORE_REF="${CORE_REF:-57d0d71}"
 
 # Optional args: $1 = test path/dir (relative to worktree root), $2… = extra pest flags.
 TARGET="${1:-tests/Feature/Plugins/VbComplianceExport}"

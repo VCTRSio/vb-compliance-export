@@ -1,23 +1,23 @@
 {
-  "slug": "vb-compliance-export",
-  "name": "Compliance Export",
-  "version": "0.1.0",
-  "description": "Export a scoped, attested change-control evidence package from the platform audit log, organised into FTC Safeguards Rule 314.4 control families, with a declared-coverage section stating what the platform does not log.",
-  "author": "VCTRS",
-  "category": "compliance",
-  "visibility": "marketplace",
-  "engines": {
-    "vctrbase": "^1.0.0"
-  },
-  "links": {
-    "repository": "https://github.com/VCTRSio/vb-compliance-export",
-    "homepage": "https://vctrs.io"
-  },
-  "provider": "Vctrs\\Plugins\\VbComplianceExport\\VbComplianceExportServiceProvider",
-  "artifact": {
-    "url": "https://github.com/VCTRSio/vb-compliance-export/releases/download/v0.1.0/vb-compliance-export-0.1.0.zip",
-    "digest": "REPLACE-WITH-VALUE-PRINTED-BY-RELEASE-CI",
-    "signature": "REPLACE-WITH-VALUE-PRINTED-BY-RELEASE-CI",
-    "keyId": "vctrs-ed25519-2026"
-  }
+    "slug": "vb-compliance-export",
+    "name": "Compliance Export",
+    "version": "0.1.1",
+    "description": "Export a scoped, attested change-control evidence package from the platform audit log, organised into FTC Safeguards Rule 314.4 control families, with a declared-coverage section stating what the platform does not log.",
+    "author": "VCTRS",
+    "category": "compliance",
+    "visibility": "marketplace",
+    "engines": {
+        "vctrbase": "^1.0.0"
+    },
+    "links": {
+        "repository": "https://github.com/VCTRSio/vb-compliance-export",
+        "homepage": "https://vctrs.io"
+    },
+    "provider": "Vctrs\\Plugins\\VbComplianceExport\\VbComplianceExportServiceProvider",
+    "artifact": {
+        "url": "https://github.com/VCTRSio/vb-compliance-export/releases/download/v0.1.1/vb-compliance-export-0.1.1.zip",
+        "digest": "REPLACE-WITH-VALUE-PRINTED-BY-RELEASE-CI",
+        "signature": "REPLACE-WITH-VALUE-PRINTED-BY-RELEASE-CI",
+        "keyId": "vctrs-ed25519-2026"
+    }
 }

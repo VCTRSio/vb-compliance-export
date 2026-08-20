@@ -1,116 +1,117 @@
 {
-  "specVersion": 1,
-  "tier": "module",
-  "slug": "vb-compliance-export",
-  "name": "Compliance Export",
-  "navLabel": "Compliance Export",
-  "navIcon": "fileCheck",
-  "description": "Export a scoped, attested change-control evidence package from the platform audit log, organised into FTC Safeguards Rule 314.4 control families, with a declared-coverage section stating what the platform does not log.",
-  "author": "VCTRS",
-  "category": "compliance",
-  "visibility": "marketplace",
-  "publisher": {
-    "org": "VCTRSio",
-    "keyId": "vctrs-ed25519-2026"
-  },
-  "permissions": [
-    {
-      "resource": "exports",
-      "actions": [
-        "run"
-      ],
-      "scope": "rooftop"
+    "specVersion": 1,
+    "tier": "module",
+    "slug": "vb-compliance-export",
+    "name": "Compliance Export",
+    "navLabel": "Compliance Export",
+    "navIcon": "fileCheck",
+    "description": "Export a scoped, attested change-control evidence package from the platform audit log, organised into FTC Safeguards Rule 314.4 control families, with a declared-coverage section stating what the platform does not log.",
+    "author": "VCTRS",
+    "category": "compliance",
+    "visibility": "marketplace",
+    "publisher": {
+        "org": "VCTRSio",
+        "keyId": "vctrs-ed25519-2026"
     },
-    {
-      "resource": "values",
-      "actions": [
-        "include"
-      ],
-      "scope": "rooftop"
-    },
-    {
-      "resource": "runs",
-      "actions": [
-        "read"
-      ],
-      "scope": "rooftop"
-    }
-  ],
-  "permissionGrants": {
-    "vb-compliance-export.exports.run.rooftop": [
-      "agency_owner",
-      "agency_admin",
-      "group_owner",
-      "group_admin",
-      "rooftop_owner",
-      "rooftop_admin",
-      "read_only_auditor"
-    ],
-    "vb-compliance-export.values.include.rooftop": [
-      "agency_owner",
-      "agency_admin",
-      "group_owner",
-      "group_admin",
-      "rooftop_owner",
-      "rooftop_admin"
-    ],
-    "vb-compliance-export.runs.read.rooftop": [
-      "agency_owner",
-      "agency_admin",
-      "group_owner",
-      "group_admin",
-      "rooftop_owner",
-      "rooftop_admin",
-      "read_only_auditor"
-    ]
-  },
-  "models": [
-    {
-      "name": "ExportRun",
-      "table": "runs",
-      "fields": [
+    "permissions": [
         {
-          "name": "actor_id",
-          "type": "uuid",
-          "index": true
+            "resource": "exports",
+            "actions": [
+                "run"
+            ],
+            "scope": "rooftop"
         },
         {
-          "name": "matter",
-          "type": "string"
+            "resource": "values",
+            "actions": [
+                "include"
+            ],
+            "scope": "rooftop"
         },
         {
-          "name": "filters_json",
-          "type": "text"
-        },
-        {
-          "name": "format",
-          "type": "string"
-        },
-        {
-          "name": "values_included",
-          "type": "boolean"
-        },
-        {
-          "name": "row_count",
-          "type": "integer",
-          "nullable": true
-        },
-        {
-          "name": "sha256",
-          "type": "string",
-          "nullable": true
-        },
-        {
-          "name": "status",
-          "type": "string"
+            "resource": "runs",
+            "actions": [
+                "read"
+            ],
+            "scope": "rooftop"
         }
-      ]
-    }
-  ],
-  "api": {
-    "resources": [
-      "exports",
-      "runs"
-    ]
-  }
+    ],
+    "permissionGrants": {
+        "vb-compliance-export.exports.run.rooftop": [
+            "agency_owner",
+            "agency_admin",
+            "group_owner",
+            "group_admin",
+            "rooftop_owner",
+            "rooftop_admin",
+            "read_only_auditor"
+        ],
+        "vb-compliance-export.values.include.rooftop": [
+            "agency_owner",
+            "agency_admin",
+            "group_owner",
+            "group_admin",
+            "rooftop_owner",
+            "rooftop_admin"
+        ],
+        "vb-compliance-export.runs.read.rooftop": [
+            "agency_owner",
+            "agency_admin",
+            "group_owner",
+            "group_admin",
+            "rooftop_owner",
+            "rooftop_admin",
+            "read_only_auditor"
+        ]
+    },
+    "models": [
+        {
+            "name": "ExportRun",
+            "table": "runs",
+            "fields": [
+                {
+                    "name": "actor_id",
+                    "type": "uuid",
+                    "index": true
+                },
+                {
+                    "name": "matter",
+                    "type": "string"
+                },
+                {
+                    "name": "filters_json",
+                    "type": "text"
+                },
+                {
+                    "name": "format",
+                    "type": "string"
+                },
+                {
+                    "name": "values_included",
+                    "type": "boolean"
+                },
+                {
+                    "name": "row_count",
+                    "type": "integer",
+                    "nullable": true
+                },
+                {
+                    "name": "sha256",
+                    "type": "string",
+                    "nullable": true
+                },
+                {
+                    "name": "status",
+                    "type": "string"
+                }
+            ]
+        }
+    ],
+    "api": {
+        "resources": [
+            "exports",
+            "runs"
+        ]
+    },
+    "version": "0.1.1"
 }
