@@ -4,6 +4,16 @@ All notable changes to `vb-compliance-export` are documented here. The format fo
 [Keep a Changelog](https://keepachangelog.com/), and the project adheres to
 [Semantic Versioning](https://semver.org/).
 
+## [0.1.2] - 2026-08-22
+
+### Fixed
+
+- **Sargable keyset pagination in `AuditEventReader::stream()`** — added a leading
+  `created_at <= cursor` conjunct before the keyset OR-group so Postgres pushes the bound
+  into the `(tenant_type, tenant_id, created_at DESC)` index instead of re-scanning from
+  the top each page (quadratic on deep, multi-year regulator exports). Correctness
+  unchanged; the OR-group remains the exact `(created_at, id)` keyset tiebreak.
+
 ## [Unreleased]
 
 Feature-complete and ready to release. **Not released** — no tag, no push, no publish, no

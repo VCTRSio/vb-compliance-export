@@ -52,13 +52,22 @@ final class AuditEventReader
                 ->limit($batchSize);
 
             if ($lastCreatedAt !== null) {
-                $query->where(function (Builder $q) use ($lastCreatedAt, $lastId): void {
-                    $q->where('created_at', '<', $lastCreatedAt)
-                        ->orWhere(function (Builder $q2) use ($lastCreatedAt, $lastId): void {
-                            $q2->where('created_at', '=', $lastCreatedAt)
-                                ->where('id', '<', $lastId);
-                        });
-                });
+                // Leading sargable conjunct (PERFORMANCE, load-bearing): lets Postgres push
+                // created_at into the (tenant_type, tenant_id, created_at DESC) index Index Cond
+                // instead of restarting the scan every page -- quadratic on deep, multi-year
+                // regulator exports. Logically redundant with the keyset OR-group below (which
+                // already implies created_at <= cursor), but the planner cannot derive a range
+                // bound from an OR, so the bare OR form re-scans from the top each page. Mirrors
+                // the core fix in AuditController::index / AuditDirectory. Correctness is
+                // unchanged: the OR-group remains the exact (created_at, id) keyset tiebreak.
+                $query->where('created_at', '<=', $lastCreatedAt)
+                    ->where(function (Builder $q) use ($lastCreatedAt, $lastId): void {
+                        $q->where('created_at', '<', $lastCreatedAt)
+                            ->orWhere(function (Builder $q2) use ($lastCreatedAt, $lastId): void {
+                                $q2->where('created_at', '=', $lastCreatedAt)
+                                    ->where('id', '<', $lastId);
+                            });
+                    });
             }
 
             $batch = $query->get();

@@ -1,7 +1,7 @@
 {
     "slug": "vb-compliance-export",
     "name": "Compliance Export",
-    "version": "0.1.1",
+    "version": "0.1.2",
     "description": "Export a scoped, attested change-control evidence package from the platform audit log, organised into FTC Safeguards Rule 314.4 control families, with a declared-coverage section stating what the platform does not log.",
     "author": "VCTRS",
     "category": "compliance",
