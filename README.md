@@ -492,7 +492,7 @@ ambient tenant instead.
 
 ```bash
 npm install
-bash scripts/test-in-app.sh    # Pest, whole suite, in a throwaway app worktree
+bash scripts/test-in-app.sh    # Pest suite against ../../vctrbase-php
 php tools/plugin-lint.php      # tenant-RLS + import boundary + the sole-import allowlist
 npm run test                   # Vitest — the ESM mount contract
 npm run build                  # -> dist/entry.js
@@ -506,43 +506,21 @@ App\Plugins\PluginModel`, not `Model`, or `ExportRun::create()` cannot insert ag
 and NOT NULL tenant columns; and the migration must carry `OWNER TO postgres`, which the
 generator omits — that is RLS element 6 in §8. Regenerating the scaffold silently reverts both.
 
-### The harness pin is PARTIAL — read this before debugging a mysterious gate change
+### The core version under test
 
-`scripts/test-in-app.sh` creates a throwaway `vctrbase-php` worktree with
-`git worktree add --detach`, pinned to core **`f7ad1f7`** via `CORE_REF`, and **re-verifies the
-pin on every run**. A drifted worktree is not an abort: the script prints the mismatch,
-**re-checks-out the worktree to the pin** (`checkout --detach --force`, discarding local edits
-— it is a throwaway) and continues. It aborts only if that re-checkout fails or leaves `HEAD`
-somewhere other than the pin. Either way the run prints `>> core pin verified: … @ <sha>`, and
-that line is the thing to read.
-
-That pins the **app tree**. It does **not** pin the **Composer dependency graph**: `vendor/` is
-mounted from the main `vctrbase-php` checkout, which tracks core `master` and is normally many
-commits ahead of the pin. This is per the project mandate and is **not** a defect to fix — but
-the cost is real and is stated plainly here so the next person finds it. A plain
-`composer install` in the main checkout, after a concurrent core workstream bumps
-`composer.lock`, silently swaps library versions underneath a pinned app tree. **Gate results
-can therefore change with no commit in this plugin, no change to `CORE_REF`, and no change to
-the worktree.** If a result moves and nothing in this repo explains it, check
-`git -C <main> log --oneline -- composer.lock` and the `vendor/` mtimes *before* suspecting the
-plugin.
+`scripts/test-in-app.sh` runs the suite against the core checkout at `../../vctrbase-php`, at
+whatever commit it is on, or against `$CORE`. The run prints that commit. Core's CI also runs the
+released version of this plugin against every core change.
 
 Other harness facts worth knowing:
 
-- Migrations are **pre-migrated once** inside `test-in-app.sh`. Do **not** add a `beforeEach`
+- Migrations are **pre-migrated once** by the test script. Do **not** add a `beforeEach`
   migration hook — creating plugin tables inside the owner-connection test transaction
   deadlocks any job on the `app_user` RLS connection.
-- `docker compose run` must keep `--no-deps`. Without it, `compose run` recreates the shared
-  postgres service, dangles a network endpoint, and takes the whole stack down for every other
-  session using it.
 - `dist/` is **gitignored and must not be committed** — `release.yml` and
   `scripts/build-zip.sh` build it. `SignedInstallBootTest` asserts the installed artifact
   actually contains the file `manifest.ui.entry` names, so a harness run with an unbuilt
   `dist/` fails loudly instead of silently installing a plugin with a missing ESM entry.
-- **The throwaway worktree is never removed.** It persists between runs by design (that is
-  why the pin is re-verified, and why a changed `CORE_REF` re-checks-out rather than recreates
-  it), and it stays in `git worktree list` in the main checkout until someone runs
-  `git worktree remove`. Clean it up when the build is done.
 - **Vitest runs with no config file.** There is no `vitest.config.*` and no root
   `vite.config.ts`, so `npm run test` uses Vitest's defaults (each suite declares
   `// @vitest-environment jsdom` in a docblock) while `npm run build` resolves through
